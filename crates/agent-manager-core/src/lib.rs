@@ -1,0 +1,21 @@
+//! Agent Manager's logic and storage. No UI code and no GPUI dependency:
+//! everything that can be tested without a window lives here.
+
+pub mod claude;
+pub mod image;
+pub mod sessions;
+pub mod settings;
+pub mod tree;
+
+use std::path::PathBuf;
+
+/// The folder Agent Manager keeps its files in. `AGENT_MANAGER_HOME` overrides
+/// it, so tests and smoke tests do not touch the user's own files.
+pub fn data_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("AGENT_MANAGER_HOME") {
+        return PathBuf::from(home);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("agent-manager")
+}

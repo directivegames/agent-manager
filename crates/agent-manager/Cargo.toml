@@ -1,0 +1,17 @@
+[package]
+name = "agent-manager"
+description = "The Agent Manager desktop app (GPUI and GPUI Kit)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+agent-manager-core.workspace = true
+dg-ui.workspace = true
+dg-update.workspace = true
+
+[target."cfg(windows)".build-dependencies]
+winresource.workspace = true

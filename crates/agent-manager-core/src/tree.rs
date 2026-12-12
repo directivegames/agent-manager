@@ -1,0 +1,571 @@
+//! The session list as a tree: agent, then the folder the agent worked in,
+//! then sessions, with each child session (subagent, fork, started,
+//! continued) under the session it came from, even when it worked in
+//! another folder. Also the rows the tree shows and how the keys move
+//! through them, so the UI only draws.
+
+use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
+
+use crate::sessions::{AgentKind, SessionInfo, matches};
+
+/// A row of the tree, stable across scans so selection and folding stay.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NodeId {
+    Agent(AgentKind),
+    /// The agent and the folder's key: its path, or [`SCRATCH`].
+    Folder(AgentKind, String),
+    /// The agent and the session's id.
+    Session(AgentKind, String),
+}
+
+/// The key of the folder that holds every one-off folder the Claude app
+/// makes for a single session.
+pub const SCRATCH: &str = "scratch";
+
+/// What a row shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowKind {
+    Agent {
+        agent: AgentKind,
+        folders: usize,
+    },
+    Folder {
+        name: String,
+        path: String,
+        scratch: bool,
+        sessions: usize,
+    },
+    /// `index` points into the sessions the tree was built from.
+    Session {
+        index: usize,
+        children: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub depth: usize,
+    pub kind: RowKind,
+    pub expandable: bool,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Tree {
+    agents: Vec<AgentNode>,
+}
+
+#[derive(Debug)]
+struct AgentNode {
+    agent: AgentKind,
+    folders: Vec<FolderNode>,
+}
+
+#[derive(Debug)]
+struct FolderNode {
+    key: String,
+    name: String,
+    path: String,
+    sessions: Vec<SessionNode>,
+    count: usize,
+    latest: SystemTime,
+}
+
+#[derive(Debug)]
+struct SessionNode {
+    index: usize,
+    children: Vec<SessionNode>,
+}
+
+impl SessionNode {
+    fn count(&self) -> usize {
+        1 + self.children.iter().map(SessionNode::count).sum::<usize>()
+    }
+
+    fn latest(&self, sessions: &[SessionInfo]) -> SystemTime {
+        self.children
+            .iter()
+            .map(|c| c.latest(sessions))
+            .fold(sessions[self.index].modified, SystemTime::max)
+    }
+}
+
+/// Whether `path` is a folder the Claude app made for one session.
+pub fn is_scratch(path: &str) -> bool {
+    path.replace('\\', "/")
+        .to_lowercase()
+        .contains("/claude/scratch-workspaces/")
+}
+
+/// The last part of a path, for a folder's name.
+pub fn folder_name(path: &str) -> &str {
+    path.rsplit(['\\', '/'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+impl Tree {
+    /// The tree of `sessions` (newest first), keeping only the sessions
+    /// that match `query` and the ones above them.
+    pub fn build(sessions: &[SessionInfo], query: &str) -> Self {
+        let index: HashMap<(AgentKind, &str), usize> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((s.agent, s.id.as_str()), i))
+            .collect();
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut roots = Vec::new();
+        for (i, s) in sessions.iter().enumerate() {
+            match s
+                .parent
+                .as_ref()
+                .and_then(|(id, _)| index.get(&(s.agent, id.as_str())))
+            {
+                Some(&p) if p != i => children.entry(p).or_default().push(i),
+                _ => roots.push(i),
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut nodes: Vec<SessionNode> = Vec::new();
+        for &root in &roots {
+            if let Some(node) = grow(root, sessions, &children, query, &mut seen) {
+                nodes.push(node);
+            }
+        }
+        // Sessions in a loop of parents have no root: show them at the top.
+        for i in 0..sessions.len() {
+            if !seen.contains(&i)
+                && let Some(node) = grow(i, sessions, &children, query, &mut seen)
+            {
+                nodes.push(node);
+            }
+        }
+
+        let mut agents: Vec<AgentNode> = Vec::new();
+        for node in nodes {
+            let session = &sessions[node.index];
+            let agent = match agents.iter().position(|a| a.agent == session.agent) {
+                Some(a) => &mut agents[a],
+                None => {
+                    agents.push(AgentNode {
+                        agent: session.agent,
+                        folders: Vec::new(),
+                    });
+                    agents.last_mut().unwrap()
+                }
+            };
+            let scratch = is_scratch(&session.project);
+            let key = if scratch {
+                SCRATCH.to_string()
+            } else {
+                session.project.clone()
+            };
+            let folder = match agent.folders.iter().position(|f| f.key == key) {
+                Some(f) => &mut agent.folders[f],
+                None => {
+                    agent.folders.push(FolderNode {
+                        name: if scratch {
+                            "Scratch folders".into()
+                        } else {
+                            folder_name(&session.project).to_string()
+                        },
+                        path: if scratch {
+                            "Folders the Claude app made for one session".into()
+                        } else {
+                            session.project.clone()
+                        },
+                        key,
+                        sessions: Vec::new(),
+                        count: 0,
+                        latest: SystemTime::UNIX_EPOCH,
+                    });
+                    agent.folders.last_mut().unwrap()
+                }
+            };
+            folder.count += node.count();
+            folder.latest = folder.latest.max(node.latest(sessions));
+            folder.sessions.push(node);
+        }
+        for agent in &mut agents {
+            agent.folders.sort_by_key(|f| std::cmp::Reverse(f.latest));
+        }
+        agents.sort_by_key(|a| a.agent as u8);
+        Self { agents }
+    }
+
+    /// How many sessions the tree holds, children included.
+    pub fn count(&self) -> usize {
+        self.agents
+            .iter()
+            .flat_map(|a| &a.folders)
+            .map(|f| f.count)
+            .sum()
+    }
+
+    /// The rows on screen: everything under an expanded row, or under every
+    /// row when `all` (while searching).
+    pub fn rows(
+        &self,
+        sessions: &[SessionInfo],
+        expanded: &HashSet<NodeId>,
+        all: bool,
+    ) -> Vec<Row> {
+        let open = |id: &NodeId| all || expanded.contains(id);
+        let mut rows = Vec::new();
+        for agent in &self.agents {
+            let id = NodeId::Agent(agent.agent);
+            let is_open = open(&id);
+            rows.push(Row {
+                id: id.clone(),
+                parent: None,
+                depth: 0,
+                kind: RowKind::Agent {
+                    agent: agent.agent,
+                    folders: agent.folders.len(),
+                },
+                expandable: true,
+                expanded: is_open,
+            });
+            if !is_open {
+                continue;
+            }
+            for folder in &agent.folders {
+                let fid = NodeId::Folder(agent.agent, folder.key.clone());
+                let f_open = open(&fid);
+                rows.push(Row {
+                    id: fid.clone(),
+                    parent: Some(id.clone()),
+                    depth: 1,
+                    kind: RowKind::Folder {
+                        name: folder.name.clone(),
+                        path: folder.path.clone(),
+                        scratch: folder.key == SCRATCH,
+                        sessions: folder.count,
+                    },
+                    expandable: true,
+                    expanded: f_open,
+                });
+                if f_open {
+                    for node in &folder.sessions {
+                        session_rows(node, sessions, &fid, 2, &open, &mut rows);
+                    }
+                }
+            }
+        }
+        rows
+    }
+}
+
+/// The node for `i` and the children that match, or `None` when neither it
+/// nor any child matches `query`.
+fn grow(
+    i: usize,
+    sessions: &[SessionInfo],
+    children: &HashMap<usize, Vec<usize>>,
+    query: &str,
+    seen: &mut HashSet<usize>,
+) -> Option<SessionNode> {
+    if !seen.insert(i) {
+        return None;
+    }
+    let kids: Vec<SessionNode> = children
+        .get(&i)
+        .into_iter()
+        .flatten()
+        .filter_map(|&c| grow(c, sessions, children, query, seen))
+        .collect();
+    (matches(&sessions[i], query) || !kids.is_empty()).then_some(SessionNode {
+        index: i,
+        children: kids,
+    })
+}
+
+fn session_rows(
+    node: &SessionNode,
+    sessions: &[SessionInfo],
+    parent: &NodeId,
+    depth: usize,
+    open: &dyn Fn(&NodeId) -> bool,
+    rows: &mut Vec<Row>,
+) {
+    let session = &sessions[node.index];
+    let id = NodeId::Session(session.agent, session.id.clone());
+    let expandable = !node.children.is_empty();
+    let is_open = expandable && open(&id);
+    rows.push(Row {
+        id: id.clone(),
+        parent: Some(parent.clone()),
+        depth,
+        kind: RowKind::Session {
+            index: node.index,
+            children: node.children.len(),
+        },
+        expandable,
+        expanded: is_open,
+    });
+    if is_open {
+        for child in &node.children {
+            session_rows(child, sessions, &id, depth + 1, open, rows);
+        }
+    }
+}
+
+/// A key press in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    First,
+    Last,
+    /// Fold the row, or go to its parent.
+    Left,
+    /// Unfold the row, or go into it.
+    Right,
+    Parent,
+    Toggle,
+}
+
+/// What a key press does: the row to select, and a row to fold or unfold.
+#[derive(Debug, Default, PartialEq)]
+pub struct Step {
+    pub select: Option<NodeId>,
+    pub expand: Option<(NodeId, bool)>,
+}
+
+/// What `mv` does with `selected` among `rows`. With nothing selected, any
+/// move selects the first row.
+pub fn step(rows: &[Row], selected: Option<&NodeId>, mv: Move) -> Step {
+    let Some(i) = selected.and_then(|id| rows.iter().position(|r| &r.id == id)) else {
+        return Step {
+            select: rows.first().map(|r| r.id.clone()),
+            expand: None,
+        };
+    };
+    let row = &rows[i];
+    let select = |j: usize| Step {
+        select: rows.get(j).map(|r| r.id.clone()),
+        expand: None,
+    };
+    let fold = |open: bool| Step {
+        select: None,
+        expand: Some((row.id.clone(), open)),
+    };
+    let to_parent = || Step {
+        select: row.parent.clone(),
+        expand: None,
+    };
+    match mv {
+        Move::Up => select(i.saturating_sub(1)),
+        Move::Down => select((i + 1).min(rows.len() - 1)),
+        Move::First => select(0),
+        Move::Last => select(rows.len() - 1),
+        Move::Left if row.expandable && row.expanded => fold(false),
+        Move::Left | Move::Parent => to_parent(),
+        Move::Right if row.expandable && !row.expanded => fold(true),
+        Move::Right if row.expandable => select(i + 1),
+        Move::Right => Step::default(),
+        Move::Toggle if row.expandable => fold(!row.expanded),
+        Move::Toggle => Step::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::ChildKind;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn session(
+        id: &str,
+        project: &str,
+        age: u64,
+        parent: Option<(&str, ChildKind)>,
+    ) -> SessionInfo {
+        SessionInfo {
+            agent: AgentKind::Claude,
+            id: id.into(),
+            path: PathBuf::from(format!("{id}.jsonl")),
+            project: project.into(),
+            title: format!("Title {id}"),
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age),
+            size: 0,
+            parent: parent.map(|(p, k)| (p.to_string(), k)),
+        }
+    }
+
+    /// Newest first, as a scan returns them.
+    fn sample() -> Vec<SessionInfo> {
+        vec![
+            session(
+                "sub",
+                r"D:\work\grit",
+                1,
+                Some(("main", ChildKind::Subagent)),
+            ),
+            session("main", r"D:\work\grit", 2, None),
+            session(
+                "review",
+                r"D:\work\review-wt",
+                3,
+                Some(("tpl", ChildKind::Started)),
+            ),
+            session("ci", r"D:\work\grit", 4, None),
+            session(
+                "scratch",
+                r"C:\Users\me\AppData\Roaming\Claude\scratch-workspaces\a\b\scratch-1",
+                5,
+                None,
+            ),
+            session("tpl", r"D:\work\develop", 6, None),
+            session(
+                "orphan",
+                r"D:\work\develop",
+                7,
+                Some(("gone", ChildKind::Fork)),
+            ),
+        ]
+    }
+
+    fn everything(tree: &Tree, sessions: &[SessionInfo]) -> Vec<String> {
+        tree.rows(sessions, &HashSet::new(), true)
+            .into_iter()
+            .map(|r| {
+                let name = match r.kind {
+                    RowKind::Agent { agent, .. } => agent.label().to_string(),
+                    RowKind::Folder { name, sessions, .. } => format!("{name} ({sessions})"),
+                    RowKind::Session { index, .. } => sessions[index].id.clone(),
+                };
+                format!("{}{name}", "  ".repeat(r.depth))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sessions_group_by_agent_and_folder_with_children_under_their_parent() {
+        let sessions = sample();
+        let tree = Tree::build(&sessions, "");
+        assert_eq!(
+            everything(&tree, &sessions),
+            [
+                "Claude Code",
+                "  grit (3)",
+                "    main",
+                "      sub",
+                "    ci",
+                "  develop (3)",
+                "    tpl",
+                "      review",
+                "    orphan",
+                "  Scratch folders (1)",
+                "    scratch",
+            ]
+        );
+        assert_eq!(tree.count(), 7);
+    }
+
+    #[test]
+    fn a_search_keeps_the_sessions_above_a_match() {
+        let sessions = sample();
+        let tree = Tree::build(&sessions, "review");
+        assert_eq!(
+            everything(&tree, &sessions),
+            ["Claude Code", "  develop (2)", "    tpl", "      review"]
+        );
+    }
+
+    #[test]
+    fn a_loop_of_parents_still_shows_every_session() {
+        let sessions = vec![
+            session("a", "p", 1, Some(("b", ChildKind::Fork))),
+            session("b", "p", 2, Some(("a", ChildKind::Fork))),
+        ];
+        assert_eq!(Tree::build(&sessions, "").count(), 2);
+    }
+
+    #[test]
+    fn folded_rows_hide_what_is_under_them() {
+        let sessions = sample();
+        let tree = Tree::build(&sessions, "");
+        let open: HashSet<NodeId> = [
+            NodeId::Agent(AgentKind::Claude),
+            NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into()),
+        ]
+        .into();
+        let ids: Vec<NodeId> = tree
+            .rows(&sessions, &open, false)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let s = |id: &str| NodeId::Session(AgentKind::Claude, id.into());
+        let f = |key: &str| NodeId::Folder(AgentKind::Claude, key.into());
+        assert_eq!(
+            ids,
+            [
+                NodeId::Agent(AgentKind::Claude),
+                f(r"D:\work\grit"),
+                s("main"),
+                s("ci"),
+                f(r"D:\work\develop"),
+                f(SCRATCH),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_keys_move_fold_and_climb() {
+        let sessions = sample();
+        let tree = Tree::build(&sessions, "");
+        let agent = NodeId::Agent(AgentKind::Claude);
+        let grit = NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into());
+        let main = NodeId::Session(AgentKind::Claude, "main".into());
+        let open: HashSet<NodeId> = [agent.clone(), grit.clone()].into();
+        let rows = tree.rows(&sessions, &open, false);
+        let go = |from: &NodeId, mv| step(&rows, Some(from), mv);
+        let select = |id: &NodeId| Step {
+            select: Some(id.clone()),
+            expand: None,
+        };
+
+        assert_eq!(step(&rows, None, Move::Down), select(&agent));
+        assert_eq!(go(&grit, Move::Down), select(&main));
+        assert_eq!(go(&grit, Move::Up), select(&agent));
+        assert_eq!(go(&agent, Move::Up), select(&agent));
+        // main has a folded child: Right unfolds it, Left climbs out.
+        assert_eq!(
+            go(&main, Move::Right),
+            Step {
+                select: None,
+                expand: Some((main.clone(), true))
+            }
+        );
+        assert_eq!(go(&main, Move::Left), select(&grit));
+        // grit is open: Left folds it, Right goes into it.
+        assert_eq!(
+            go(&grit, Move::Left),
+            Step {
+                select: None,
+                expand: Some((grit.clone(), false))
+            }
+        );
+        assert_eq!(go(&grit, Move::Right), select(&main));
+        assert_eq!(go(&main, Move::Parent), select(&grit));
+        assert_eq!(go(&main, Move::Last), select(&rows.last().unwrap().id));
+    }
+
+    #[test]
+    fn scratch_folders_are_recognised_on_any_platform() {
+        assert!(is_scratch(
+            r"C:\Users\me\AppData\Roaming\Claude\scratch-workspaces\x"
+        ));
+        assert!(is_scratch(
+            "/Users/me/Library/Application Support/Claude/scratch-workspaces/x"
+        ));
+        assert!(!is_scratch(r"D:\work\grit"));
+        assert_eq!(folder_name(r"D:\work\grit\"), "grit");
+    }
+}

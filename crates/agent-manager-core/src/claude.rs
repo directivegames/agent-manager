@@ -1,0 +1,712 @@
+//! Claude Code's sessions: one JSONL file per session in
+//! `~/.claude/projects/<project>/<session id>.jsonl`. Each line is a record;
+//! `user` and `assistant` records hold the conversation, and the rest
+//! (titles, requests, file history and more) is bookkeeping we mostly skip.
+//!
+//! Child sessions: a subagent's transcript is in
+//! `<project>/<parent id>/subagents/agent-<id>.jsonl`, with its type and task
+//! in `agent-<id>.meta.json` beside it. A session that was started, forked or
+//! continued from another one says so in a `derived-from` record.
+
+use std::fs::File;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use serde_json::Value;
+
+use crate::image::{self, Unshown};
+
+use crate::sessions::{
+    Agent, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo, cut, one_line,
+};
+
+/// How much of the start and of the end of a file a scan reads.
+const PEEK: u64 = 64 * 1024;
+/// Longest text kept for one part of a transcript, so one huge tool result
+/// cannot make the view slow.
+const MAX_TEXT: usize = 20_000;
+const MAX_TOOL_OUTPUT: usize = 4_000;
+const MAX_TOOL_INPUT: usize = 2_000;
+
+pub struct Claude {
+    /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+    root: PathBuf,
+}
+
+impl Claude {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Claude Code's folder on this machine, if there is one.
+    pub fn from_env() -> Option<Self> {
+        let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
+        root.join("projects").is_dir().then(|| Self::new(root))
+    }
+}
+
+impl Agent for Claude {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Claude
+    }
+
+    fn scan(&self) -> Result<Vec<SessionInfo>> {
+        let projects = self.root.join("projects");
+        let dirs = std::fs::read_dir(&projects)
+            .with_context(|| format!("reading {}", projects.display()))?;
+        let mut sessions: Vec<SessionInfo> = dirs
+            .flatten()
+            .flat_map(|dir| scan_project(&dir.path()))
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
+        Ok(sessions)
+    }
+
+    fn load(&self, session: &SessionInfo) -> Result<Vec<Entry>> {
+        load_file(
+            &session.path,
+            session.child_kind() == Some(ChildKind::Subagent),
+        )
+    }
+}
+
+/// The sessions in one project folder, subagents included.
+fn scan_project(dir: &Path) -> Vec<SessionInfo> {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut sessions = Vec::new();
+    for file in files.flatten() {
+        let path = file.path();
+        if file.file_type().is_ok_and(|t| t.is_dir()) {
+            sessions.extend(scan_subagents(&path));
+        } else if path.extension().is_some_and(|ext| ext == "jsonl")
+            && let Ok(Some(info)) = scan_file(&path)
+        {
+            sessions.push(info);
+        }
+    }
+    sessions
+}
+
+/// The subagents of the session whose folder is `dir`
+/// (`<project>/<session id>`). A subagent's id is `<session id>/agent-<id>`.
+pub fn scan_subagents(dir: &Path) -> Vec<SessionInfo> {
+    let Some(parent) = dir.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+        return Vec::new();
+    };
+    let Ok(files) = std::fs::read_dir(dir.join("subagents")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for file in files.flatten() {
+        let path = file.path();
+        let is_agent = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"));
+        if !is_agent {
+            continue;
+        }
+        // There are many subagents: with a meta file, the scan reads only
+        // that. Its folder is its parent's, which the tree shows it under.
+        let info = match subagent_title(&path.with_extension("meta.json")) {
+            Some(title) => {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                SessionInfo {
+                    agent: AgentKind::Claude,
+                    id: file_stem(&path),
+                    path: path.clone(),
+                    project: String::new(),
+                    title,
+                    modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    size: meta.len(),
+                    parent: None,
+                }
+            }
+            None => match scan_file(&path) {
+                Ok(Some(info)) => info,
+                _ => continue,
+            },
+        };
+        found.push(SessionInfo {
+            id: format!("{parent}/{}", info.id),
+            parent: Some((parent.clone(), ChildKind::Subagent)),
+            ..info
+        });
+    }
+    found
+}
+
+/// "<task> · <agent type>" from a subagent's `.meta.json`: the task first,
+/// as a row cut short should still say what the subagent did.
+fn subagent_title(meta: &Path) -> Option<String> {
+    let meta: Value = serde_json::from_slice(&std::fs::read(meta).ok()?).ok()?;
+    let kind = meta.get("agentType").and_then(Value::as_str);
+    let task = meta.get("description").and_then(Value::as_str);
+    let title = match (kind, task) {
+        (Some(kind), Some(task)) => format!("{task} · {kind}"),
+        (Some(one), None) | (None, Some(one)) => one.to_string(),
+        (None, None) => return None,
+    };
+    Some(one_line(&title, 120))
+}
+
+/// The session this one came from, from a `derived-from` record. Compacting
+/// a session in place names the session itself: that is not a parent.
+fn derived_from(record: &Value) -> Option<(String, ChildKind)> {
+    let own = record.get("sessionId").and_then(Value::as_str);
+    record.get("sessions")?.as_array()?.iter().find_map(|from| {
+        let id = from.get("id").and_then(Value::as_str)?;
+        if Some(id) == own {
+            return None;
+        }
+        let kind = match from.get("via").and_then(Value::as_str) {
+            Some("fork") => ChildKind::Fork,
+            Some("compact") => ChildKind::Continued,
+            _ => ChildKind::Started,
+        };
+        Some((id.to_string(), kind))
+    })
+}
+
+/// The list entry for one session file, or `None` for a file with no
+/// conversation in it (some hold only bookkeeping).
+pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
+    let meta = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?;
+    let size = meta.len();
+    let mut file = File::open(path).with_context(|| format!("{}", path.display()))?;
+
+    let mut head = Vec::new();
+    (&mut file).take(PEEK).read_to_end(&mut head)?;
+    let mut tail = Vec::new();
+    if size > PEEK {
+        file.seek(SeekFrom::Start(size.saturating_sub(PEEK).max(PEEK)))?;
+        file.read_to_end(&mut tail)?;
+    }
+
+    let mut cwd = None;
+    let mut prompt = None;
+    let mut title = None;
+    let mut talk = false;
+    let mut parent = None;
+    // The head's last line and the tail's first line may be cut: they fail
+    // to parse and are skipped.
+    for record in records(&head).chain(records(&tail)) {
+        match record.get("type").and_then(Value::as_str) {
+            Some("custom-title") => {
+                if let Some(t) = record.get("customTitle").and_then(Value::as_str) {
+                    title = Some(t.to_string());
+                }
+            }
+            Some("derived-from") => {
+                if parent.is_none() {
+                    parent = derived_from(&record);
+                }
+            }
+            Some(kind @ ("user" | "assistant")) => {
+                talk = true;
+                if cwd.is_none() {
+                    cwd = record.get("cwd").and_then(Value::as_str).map(String::from);
+                }
+                if kind == "user" && prompt.is_none() && !is_meta(&record) {
+                    prompt = first_prompt(&record);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !talk {
+        return Ok(None);
+    }
+
+    let id = file_stem(path);
+    let project = cwd.unwrap_or_else(|| {
+        path.parent()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let title = title
+        .or(prompt)
+        .map(|t| one_line(&t, 120))
+        .unwrap_or_else(|| "(no prompt)".into());
+    Ok(Some(SessionInfo {
+        agent: AgentKind::Claude,
+        id,
+        path: path.to_path_buf(),
+        project,
+        title,
+        modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+        size,
+        parent,
+    }))
+}
+
+/// The whole transcript of one session file. Lines that do not parse are
+/// skipped: a file being written can end in half a line. A subagent's own
+/// file is all sidechain records, so `sidechain` keeps them.
+pub fn load_file(path: &Path, sidechain: bool) -> Result<Vec<Entry>> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut entries = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.with_context(|| format!("reading {}", path.display()))?;
+        if let Ok(record) = serde_json::from_str::<Value>(&line) {
+            entries_of(&record, sidechain, &mut entries);
+        }
+    }
+    Ok(entries)
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The JSON records in `bytes`, one per line, skipping lines that fail.
+fn records(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+fn is_meta(record: &Value) -> bool {
+    record.get("isMeta").and_then(Value::as_bool) == Some(true)
+}
+
+/// The text the user typed, if this record holds some. Text that starts
+/// with `<` is a command or a reminder the app added, not the user's words.
+fn first_prompt(record: &Value) -> Option<String> {
+    let content = record.get("message")?.get("content")?;
+    let texts: Vec<&str> = match content {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => vec![],
+    };
+    texts
+        .into_iter()
+        .map(str::trim)
+        .find(|t| !t.is_empty() && !t.starts_with('<'))
+        .map(String::from)
+}
+
+/// Adds the parts of the transcript one record holds.
+fn entries_of(record: &Value, sidechain: bool, out: &mut Vec<Entry>) {
+    let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+    // Subagents' records are their own conversation, not this one's.
+    let is_sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
+    if (is_sidechain && !sidechain) || is_meta(record) {
+        return;
+    }
+    let timestamp = record
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut push = |role, kind| {
+        out.push(Entry {
+            role,
+            timestamp: timestamp.clone(),
+            kind,
+        })
+    };
+    match kind {
+        "user" | "assistant" => {
+            let role = if kind == "user" {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            if record.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+                push(
+                    Role::System,
+                    EntryKind::Text("The conversation was compacted here.".into()),
+                );
+                return;
+            }
+            let Some(content) = record.get("message").and_then(|m| m.get("content")) else {
+                return;
+            };
+            match content {
+                Value::String(text) => {
+                    if !text.trim().is_empty() {
+                        push(role, EntryKind::Text(cut(text.trim(), MAX_TEXT)));
+                    }
+                }
+                Value::Array(blocks) => {
+                    let mut kinds = Vec::new();
+                    for block in blocks {
+                        block_entries(block, &mut kinds);
+                    }
+                    for kind in kinds {
+                        push(role, kind);
+                    }
+                }
+                _ => {}
+            }
+        }
+        "system" => {
+            if let Some(text) = record.get("content").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                push(
+                    Role::System,
+                    EntryKind::Text(cut(text.trim(), MAX_TOOL_OUTPUT)),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds the parts of the transcript one content block of a message holds:
+/// usually one, but a tool's result can bring pictures after its text.
+fn block_entries(block: &Value, out: &mut Vec<EntryKind>) {
+    let text_of = |key| block.get(key).and_then(Value::as_str).unwrap_or("").trim();
+    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text" => {
+            let text = text_of("text");
+            if !text.is_empty() {
+                out.push(EntryKind::Text(cut(text, MAX_TEXT)));
+            }
+        }
+        "thinking" => {
+            let text = text_of("thinking");
+            if !text.is_empty() {
+                out.push(EntryKind::Thinking(cut(text, MAX_TEXT)));
+            }
+        }
+        "redacted_thinking" => out.push(EntryKind::Thinking("(redacted)".into())),
+        "image" => out.push(picture(block, false)),
+        "tool_use" => out.push(EntryKind::ToolUse {
+            name: text_of("name").to_string(),
+            input: tool_input(block.get("input").unwrap_or(&Value::Null)),
+        }),
+        "tool_result" => {
+            let content = block.get("content");
+            let pictures: Vec<EntryKind> = match content {
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                    .map(|b| picture(b, true))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let output = cut(tool_output(content).trim(), MAX_TOOL_OUTPUT);
+            // A result that is only a picture shows as the picture.
+            if !output.is_empty() || pictures.is_empty() {
+                out.push(EntryKind::ToolResult {
+                    output,
+                    is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
+                });
+            }
+            out.extend(pictures);
+        }
+        _ => {}
+    }
+}
+
+/// An image block as a picture, or as the reason it cannot be shown.
+fn picture(block: &Value, from_tool: bool) -> EntryKind {
+    let source = block.get("source");
+    let field = |key| {
+        source
+            .and_then(|s| s.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let decoded = if field("type") == "base64" {
+        image::decode(field("media_type"), field("data"))
+    } else {
+        Err(Unshown::Format(field("type").to_string()))
+    };
+    match decoded {
+        Ok(picture) => EntryKind::Image { picture, from_tool },
+        Err(why) => EntryKind::Unshown { why, from_tool },
+    }
+}
+
+/// A tool call's input in brief: the field that says the most (the command,
+/// the file, the pattern), or else the whole input as JSON.
+fn tool_input(input: &Value) -> String {
+    const TELLING: [&str; 9] = [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "skill",
+        "description",
+        "prompt",
+    ];
+    let summary = TELLING
+        .iter()
+        .find_map(|key| input.get(*key).and_then(Value::as_str))
+        .map(String::from)
+        .unwrap_or_else(|| input.to_string());
+    cut(&summary, MAX_TOOL_INPUT)
+}
+
+/// A tool result's text: a string, or the text blocks of a list that may
+/// also hold pictures.
+fn tool_output(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .map(|b| match b.get("type").and_then(Value::as_str) {
+                Some("text") => b.get("text").and_then(Value::as_str).unwrap_or(""),
+                _ => "",
+            })
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = r#"{"type":"mode","mode":"normal","sessionId":"s1"}
+{"type":"user","cwd":"D:\\work\\app","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"type":"user","cwd":"D:\\work\\app","isMeta":true,"message":{"role":"user","content":"a reminder"}}
+{"type":"user","cwd":"D:\\work\\app","timestamp":"2026-12-01T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Fix the\nlogin bug"}]}}
+{"type":"assistant","timestamp":"2026-12-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Look at auth."}]}}
+{"type":"assistant","timestamp":"2026-12-01T10:00:03Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test","description":"Run tests"}}]}}
+{"type":"user","timestamp":"2026-12-01T10:00:04Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"1 failed"}]}]}}
+{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"subagent talk"}]}}
+{"type":"assistant","timestamp":"2026-12-01T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Fixed."}]}}
+{"type":"custom-title","customTitle":"Login fix","sessionId":"s1"}
+{"type":"user","message":{"content":"half a li"#;
+
+    fn write(dir: &Path, project: &str, name: &str, text: &str) -> PathBuf {
+        let folder = dir.join("projects").join(project);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_scan_finds_the_title_and_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "D--work-app", "s1.jsonl", SESSION);
+        let info = scan_file(&file).unwrap().unwrap();
+        assert_eq!(info.id, "s1");
+        assert_eq!(info.project, r"D:\work\app");
+        assert_eq!(info.title, "Login fix");
+    }
+
+    #[test]
+    fn without_a_title_the_first_typed_prompt_names_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = SESSION.replace(r#""customTitle":"Login fix""#, r#""x":1"#);
+        let file = write(dir.path(), "p", "s1.jsonl", &text);
+        assert_eq!(
+            scan_file(&file).unwrap().unwrap().title,
+            "Fix the login bug"
+        );
+    }
+
+    #[test]
+    fn a_file_with_only_bookkeeping_is_not_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "p", "s2.jsonl", r#"{"type":"mode","mode":"x"}"#);
+        assert_eq!(scan_file(&file).unwrap(), None);
+    }
+
+    #[test]
+    fn a_large_file_is_titled_from_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let filler = r#"{"type":"api-request","pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"#;
+        let mut text = SESSION.lines().take(9).collect::<Vec<_>>().join("\n");
+        for _ in 0..3000 {
+            text.push('\n');
+            text.push_str(filler);
+        }
+        text.push_str("\n{\"type\":\"custom-title\",\"customTitle\":\"Late title\"}\n");
+        let file = write(dir.path(), "p", "big.jsonl", &text);
+        assert!(std::fs::metadata(&file).unwrap().len() > 2 * PEEK);
+        assert_eq!(scan_file(&file).unwrap().unwrap().title, "Late title");
+    }
+
+    #[test]
+    fn the_transcript_keeps_the_conversation_and_skips_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write(dir.path(), "p", "s1.jsonl", SESSION);
+        let kinds: Vec<(Role, EntryKind)> = load_file(&file, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.role, e.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (
+                    Role::User,
+                    EntryKind::Text("<command-name>/clear</command-name>".into())
+                ),
+                (Role::User, EntryKind::Text("Fix the\nlogin bug".into())),
+                (Role::Assistant, EntryKind::Thinking("Look at auth.".into())),
+                (
+                    Role::Assistant,
+                    EntryKind::ToolUse {
+                        name: "Bash".into(),
+                        input: "cargo test".into()
+                    }
+                ),
+                (
+                    Role::User,
+                    EntryKind::ToolResult {
+                        output: "1 failed".into(),
+                        is_error: true
+                    }
+                ),
+                (Role::Assistant, EntryKind::Text("Fixed.".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scan_of_the_folder_lists_sessions_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a", "old.jsonl", SESSION);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(dir.path(), "b", "new.jsonl", SESSION);
+        write(dir.path(), "b", "notes.txt", "not a session");
+        let ids: Vec<String> = Claude::new(dir.path().to_path_buf())
+            .scan()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["new", "old"]);
+    }
+
+    #[test]
+    fn a_launched_or_forked_session_names_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let derived = |own: &str, from: &str, via: &str| {
+            format!(
+                "{{\"type\":\"derived-from\",\"sessionId\":\"{own}\",\"sessions\":[{{\"id\":\"{from}\",\"via\":\"{via}\"}}]}}\n{SESSION}"
+            )
+        };
+        let started = write(
+            dir.path(),
+            "p",
+            "kid.jsonl",
+            &derived("kid", "dad", "launch"),
+        );
+        let forked = write(
+            dir.path(),
+            "p",
+            "fork.jsonl",
+            &derived("fork", "dad", "fork"),
+        );
+        let compacted = write(
+            dir.path(),
+            "p",
+            "same.jsonl",
+            &derived("same", "same", "compact"),
+        );
+        let parent = |file: &Path| scan_file(file).unwrap().unwrap().parent;
+        assert_eq!(parent(&started), Some(("dad".into(), ChildKind::Started)));
+        assert_eq!(parent(&forked), Some(("dad".into(), ChildKind::Fork)));
+        assert_eq!(parent(&compacted), None);
+    }
+
+    #[test]
+    fn subagents_are_children_titled_from_their_meta_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "p", "dad.jsonl", SESSION);
+        let sub = SESSION.replace(
+            "\"type\":\"assistant\",",
+            "\"type\":\"assistant\",\"isSidechain\":true,",
+        );
+        let file = write(dir.path(), "p/dad/subagents", "agent-a1.jsonl", &sub);
+        std::fs::write(
+            file.with_extension("meta.json"),
+            r#"{"agentType":"Explore","description":"Find the login code"}"#,
+        )
+        .unwrap();
+        write(
+            dir.path(),
+            "p/dad/subagents/model-calls",
+            "x.jsonl",
+            SESSION,
+        );
+
+        let found = Claude::new(dir.path().to_path_buf()).scan().unwrap();
+        let kid = found.iter().find(|s| s.id == "dad/agent-a1").unwrap();
+        assert_eq!(kid.title, "Find the login code · Explore");
+        assert_eq!(kid.parent, Some(("dad".into(), ChildKind::Subagent)));
+        assert_eq!(found.len(), 2);
+        // A subagent's transcript keeps its sidechain records.
+        let entries = crate::sessions::load(kid).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.kind == EntryKind::Text("subagent talk".into()))
+        );
+    }
+
+    #[test]
+    fn pictures_show_where_the_user_pasted_them_or_a_tool_returned_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AAQQxwFgBB0gX7h/C5SAAAAABJRU5ErkJggg==";
+        let image = format!(
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{png}"}}}}"#
+        );
+        let text = [
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text","text":"See this"}},{image}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"Saved shot.png"}},{image}]}}]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t2","content":[{image}]}}]}}}}"#
+            ),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"PHN2Zy8+"}}]}}"#.to_string(),
+        ]
+        .join("\n");
+        let file = write(dir.path(), "p", "s.jsonl", &text);
+        let kinds: Vec<String> = load_file(&file, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| match e.kind {
+                EntryKind::Text(t) => t,
+                EntryKind::ToolResult { output, .. } => format!("result {output}"),
+                EntryKind::Image { picture, from_tool } => {
+                    format!("{}x{} tool={from_tool}", picture.width, picture.height)
+                }
+                EntryKind::Unshown { why, .. } => format!("{why:?}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "See this",
+                "3x2 tool=false",
+                "result Saved shot.png",
+                "3x2 tool=true",
+                "3x2 tool=true",
+                r#"Format("image/svg+xml")"#,
+            ]
+        );
+    }
+}

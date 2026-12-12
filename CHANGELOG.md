@@ -1,0 +1,11 @@
+# Changelog
+
+Each release's notes come from its section here (`## <version> (<date>)`).
+The release workflow fails if the section is missing.
+
+## Unreleased
+
+## 0.1.0 (2026-12-12)
+
+- The first version of Agent Manager: shows your Claude Code sessions in a tree by agent and folder, with subagents, forks and continued sessions under the session they came from, searches them, and shows a session's whole transcript, pictures included.
+- The tree and the transcript work from the keyboard: arrows, Backspace, Home and End, Page Up and Page Down, Tab between them, and / to search.
