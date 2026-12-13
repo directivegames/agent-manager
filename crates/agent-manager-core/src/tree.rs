@@ -208,8 +208,11 @@ impl Tree {
             folder.latest = folder.latest.max(node.latest(sessions));
             folder.sessions.push(node);
         }
+        // Scratch folders first, then the folder used last.
         for agent in &mut agents {
-            agent.folders.sort_by_key(|f| std::cmp::Reverse(f.latest));
+            agent
+                .folders
+                .sort_by_key(|f| (f.key != SCRATCH, std::cmp::Reverse(f.latest)));
         }
         agents.sort_by_key(|a| a.agent as u8);
         Self { agents }
@@ -471,6 +474,8 @@ mod tests {
             everything(&tree, &sessions),
             [
                 "Claude Code",
+                "  Scratch folders (1)",
+                "    scratch",
                 "  grit (3)",
                 "    main",
                 "      sub",
@@ -479,11 +484,21 @@ mod tests {
                 "    tpl",
                 "      review",
                 "    orphan",
-                "  Scratch folders (1)",
-                "    scratch",
             ]
         );
         assert_eq!(tree.count(), 7);
+    }
+
+    #[test]
+    fn scratch_folders_come_first_even_when_used_least_recently() {
+        let sessions = sample();
+        let tree = Tree::build(&sessions, "");
+        let keys: Vec<&str> = tree.agents[0]
+            .folders
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(keys, [SCRATCH, r"D:\work\grit", r"D:\work\develop"]);
     }
 
     #[test]
@@ -525,11 +540,11 @@ mod tests {
             ids,
             [
                 NodeId::Agent(AgentKind::Claude),
+                f(SCRATCH),
                 f(r"D:\work\grit"),
                 s("main"),
                 s("ci"),
                 f(r"D:\work\develop"),
-                f(SCRATCH),
             ]
         );
     }
@@ -541,6 +556,7 @@ mod tests {
         let agent = NodeId::Agent(AgentKind::Claude);
         let grit = NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into());
         let main = NodeId::Session(AgentKind::Claude, "main".into());
+        let scratch = NodeId::Folder(AgentKind::Claude, SCRATCH.into());
         let open: HashSet<NodeId> = [agent.clone(), grit.clone()].into();
         let rows = tree.rows(&sessions, &open, false);
         let go = |from: &NodeId, mv| step(&rows, Some(from), mv);
@@ -551,7 +567,8 @@ mod tests {
 
         assert_eq!(step(&rows, None, Move::Down), select(&agent));
         assert_eq!(go(&grit, Move::Down), select(&main));
-        assert_eq!(go(&grit, Move::Up), select(&agent));
+        assert_eq!(go(&grit, Move::Up), select(&scratch));
+        assert_eq!(go(&scratch, Move::Up), select(&agent));
         assert_eq!(go(&agent, Move::Up), select(&agent));
         // main has a folded child: Right unfolds it, Left climbs out.
         assert_eq!(
