@@ -6,6 +6,7 @@ The release workflow fails if the section is missing.
 ## Unreleased
 
 - An agent's panel lists the skills it has with no setup: the skills Codex and Cursor come with, Codex's and Claude Code's plugin skills, and the Claude app's own skills.
+- The skills list is just the skills. Open a skill to see its folder, where it comes from, and a button to open the folder.
 - On a Mac, Claude Code and Codex no longer show as not installed when Agent Manager is opened from the Finder. It finds them where your shell, the installers and the Claude and ChatGPT apps put them.
 
 ## 0.3.3 (2026-12-13)
