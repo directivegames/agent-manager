@@ -59,7 +59,7 @@ python -c "from PIL import Image; icon = Image.open('icon.png'); icon.save('agen
 
 ### Agent marks
 
-The marks in the tree are in `crates/agent-manager/assets/agents`, built into the binary by `OWN_ICONS` in `main.rs`. They are the colour SVGs of [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT, see `LICENSE.txt` there), from the `@lobehub/icons-static-svg` npm package. Cursor's is one colour and is drawn in the text colour; the rest keep their own colours. A new agent needs its mark added there and in `agent_mark` in `app.rs`.
+The marks in the tree are in `crates/agent-manager/assets/agents`, built into the binary by `OWN_ICONS` in `main.rs`. They are the colour SVGs of [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT, see `LICENSE.txt` there), from the `@lobehub/icons-static-svg` npm package. Codex uses OpenAI's knot (`openai.svg` there). It and Cursor's are one colour and are drawn in the text colour; the rest keep their own colours. A new agent needs its mark added there and in `agent_mark` in `app.rs`.
 
 ## GitHub Actions
 

@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- Codex shows OpenAI's mark.
+
 ## 0.3.2 (2026-12-13)
 
 - Each agent shows its own mark in the tree and at the top of its panel.

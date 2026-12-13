@@ -2579,8 +2579,9 @@ impl Render for MainView {
     }
 }
 
-/// The agent's own mark, `size` pixels square. Cursor's is one colour, drawn
-/// in the text colour so it shows on light and dark themes.
+/// The agent's own mark, `size` pixels square. Codex's (OpenAI's knot) and
+/// Cursor's are one colour, drawn in the text colour so they show on light
+/// and dark themes.
 fn agent_mark(agent: AgentKind, size: f32, cx: &App) -> AnyElement {
     let path = match agent {
         AgentKind::Claude => "agents/claude.svg",
@@ -2589,7 +2590,7 @@ fn agent_mark(agent: AgentKind, size: f32, cx: &App) -> AnyElement {
         AgentKind::Gemini => "agents/gemini.svg",
         AgentKind::Antigravity => "agents/antigravity.svg",
     };
-    if agent == AgentKind::Cursor {
+    if matches!(agent, AgentKind::Codex | AgentKind::Cursor) {
         Icon::empty()
             .path(path)
             .size(upx(size))
