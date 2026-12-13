@@ -4,7 +4,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 
 ## What it shows
 
-- Every session of these coding agents on this computer, in a tree: agent, then the folder the session worked in, then the session. Folders the Claude or Codex app made for a single chat are grouped under "Scratch folders".
+- Every session of these coding agents on this computer, in a tree: agent, with its own mark, then the folder the session worked in, then the session. Folders the Claude or Codex app made for a single chat are grouped under "Scratch folders".
   - Claude Code: from `~/.claude/projects`, or `CLAUDE_CONFIG_DIR`.
   - Codex: from `~/.codex/sessions` and `~/.codex/archived_sessions`, or the same folders in `CODEX_HOME`. Older compressed sessions are read too.
   - Cursor: agent chats from the editor and the `cursor-agent` command line, in `~/.cursor/projects`. Cursor keeps no tool results or times in these files, so the transcript shows prompts, replies and tool calls, with the time each prompt was sent.
@@ -19,7 +19,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
   - Select text with the mouse and copy it with Ctrl+C (⌘C). Right-click a picture to copy it.
   - The open session reads itself again when its file changes, so a running session grows as you watch. Refresh reads it at once.
 - An agent's own setup when you pick the agent's row: its version, with an Update button when a newer one is out (it runs the agent's own update command); its user instructions (Claude Code's `~/.claude/CLAUDE.md` and the files it imports, Codex's `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`); its skills, numbered and grouped by the folder they come from, including `~/.agents/skills`, which Codex, Gemini CLI, Cursor and Antigravity share; and its user-wide memory, when it keeps any (Codex's memories, Gemini CLI's saved memories, Antigravity's knowledge items).
-- A project's own setup when you pick a folder: the memory notes the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder).
+- A project's own setup when you pick a folder: the memory notes the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder, links to other folders included). They are read again each time you pick the folder.
 - Skills and memory start folded: click a section to open it, and a skill or memory note to see it as Markdown. Show in Explorer (Show in Finder on a Mac) opens each skills folder and the memory folder.
 - Right-click a folder or a session to show it in Explorer (Finder on macOS), or a session to delete it.
 

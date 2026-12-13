@@ -467,9 +467,9 @@ impl MainView {
             NodeId::Folder(agent, key) if key != tree::SCRATCH => {
                 self.panel_cursor = None;
                 self.agent_scroll.set_offset(Point::default());
-                if !self.projects.contains_key(&(*agent, key.clone())) {
-                    self.read_project(*agent, key.clone(), cx)
-                }
+                // Read again each time: skills and notes change, and the
+                // last result stays on screen until the new one is in.
+                self.read_project(*agent, key.clone(), cx)
             }
             _ => {}
         }
@@ -1127,12 +1127,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (hover, muted, muted_bg, accent) = (
-            theme.list_hover,
-            theme.muted_foreground,
-            theme.muted,
-            theme.primary,
-        );
+        let (hover, muted, muted_bg) = (theme.list_hover, theme.muted_foreground, theme.muted);
         let row = &self.rows[ix];
         let is_selected = self.selected.as_ref() == Some(&row.id)
             || matches!(&row.id, NodeId::Session(_, id) if self.marked.contains(id));
@@ -1152,7 +1147,7 @@ impl MainView {
         let (icon, name, meta, badge): (Option<Icon>, String, String, Option<&str>) =
             match &row.kind {
                 RowKind::Agent { agent, folders } => (
-                    Some(Icon::new(IconName::Sparkles).text_color(accent)),
+                    None,
                     agent.label().to_string(),
                     plural(*folders, "folder"),
                     None,
@@ -1228,6 +1223,13 @@ impl MainView {
                     })),
             )
             .when_some(icon, |d, icon| d.child(icon.size(upx(14.))))
+            .when_some(
+                match &row.kind {
+                    RowKind::Agent { agent, .. } => Some(*agent),
+                    _ => None,
+                },
+                |d, agent| d.child(agent_mark(agent, 16., cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1474,6 +1476,7 @@ impl MainView {
             .child(
                 h_flex()
                     .gap_2()
+                    .child(agent_mark(agent, 20., cx))
                     .child(
                         div()
                             .flex_1()
@@ -1846,12 +1849,16 @@ impl MainView {
         let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
         if total == 0 {
             let names: Vec<String> = dirs.iter().map(|d| d.path.display().to_string()).collect();
+            let errors = dirs
+                .iter()
+                .filter_map(|d| Some(format!("{}: {}", d.path.display(), d.error.as_ref()?)));
             body.add(
-                div()
+                v_flex()
                     .pl_6()
                     .text_sm()
                     .text_color(muted)
-                    .child(format!("No skills in {}.", names.join(" or "))),
+                    .child(format!("No skills in {}.", names.join(" or ")))
+                    .children(errors.map(|e| div().text_color(cx.theme().danger).child(e))),
             );
             return;
         }
@@ -2569,5 +2576,26 @@ impl Render for MainView {
                     .child(div().text_xs().text_color(muted).child(self.status.clone()))
                     .theme(self.themes.clone()),
             )
+    }
+}
+
+/// The agent's own mark, `size` pixels square. Cursor's is one colour, drawn
+/// in the text colour so it shows on light and dark themes.
+fn agent_mark(agent: AgentKind, size: f32, cx: &App) -> AnyElement {
+    let path = match agent {
+        AgentKind::Claude => "agents/claude.svg",
+        AgentKind::Codex => "agents/codex.svg",
+        AgentKind::Cursor => "agents/cursor.svg",
+        AgentKind::Gemini => "agents/gemini.svg",
+        AgentKind::Antigravity => "agents/antigravity.svg",
+    };
+    if agent == AgentKind::Cursor {
+        Icon::empty()
+            .path(path)
+            .size(upx(size))
+            .text_color(cx.theme().foreground)
+            .into_any_element()
+    } else {
+        img(path).flex_none().size(upx(size)).into_any_element()
     }
 }

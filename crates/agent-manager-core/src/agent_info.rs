@@ -63,6 +63,9 @@ pub struct SkillDir {
     /// `.agents/skills`, which several agents load.
     pub shared: bool,
     pub skills: Vec<Skill>,
+    /// Why the folder could not be read, when it is there but unreadable,
+    /// such as a link to a folder that is gone.
+    pub error: Option<String>,
 }
 
 /// Memory notes, and the folder or file that holds them.
@@ -204,9 +207,27 @@ fn skill_dirs(paths: Vec<PathBuf>) -> Vec<SkillDir> {
         .map(|path| SkillDir {
             shared: path.parent().and_then(Path::file_name) == Some(".agents".as_ref()),
             skills: skills(&path),
+            error: unreadable(&path),
             path,
         })
         .collect()
+}
+
+/// Why a folder that is there cannot be listed; none when it can be, or
+/// when nothing is there at all.
+fn unreadable(dir: &Path) -> Option<String> {
+    // A link is there even when what it points to is not.
+    std::fs::symlink_metadata(dir).ok()?;
+    match std::fs::read_dir(dir) {
+        Ok(_) => None,
+        Err(err) => Some(match std::fs::read_link(dir) {
+            Ok(target) => format!(
+                "It links to {}, which cannot be read: {err}",
+                target.display()
+            ),
+            Err(_) => format!("It cannot be read: {err}"),
+        }),
+    }
 }
 
 /// Memory when there are notes, else none.
@@ -848,6 +869,20 @@ mod tests {
         assert_eq!(files[0].name, "Build steps");
         assert_eq!(files[0].description, "How it builds");
         assert_eq!(files[0].text, "Run cargo build.");
+    }
+
+    #[test]
+    fn a_skills_folder_that_cannot_be_read_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("app");
+        // A file where the folder should be.
+        write(&folder.join(".claude/skills"), "not a folder");
+        let project = read_project(AgentKind::Claude, &folder, None);
+        assert!(project.skills[0].skills.is_empty());
+        assert!(project.skills[0].error.is_some());
+
+        let missing = read_project(AgentKind::Claude, &root.path().join("none"), None);
+        assert_eq!(missing.skills[0].error, None);
     }
 
     #[test]

@@ -57,6 +57,10 @@ The icons are `crates/agent-manager/resources/agent-manager.ico` (Windows exe an
 python -c "from PIL import Image; icon = Image.open('icon.png'); icon.save('agent-manager.ico', sizes=[(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]); icon.save('agent-manager.icns')"
 ```
 
+### Agent marks
+
+The marks in the tree are in `crates/agent-manager/assets/agents`, built into the binary by `OWN_ICONS` in `main.rs`. They are the colour SVGs of [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT, see `LICENSE.txt` there), from the `@lobehub/icons-static-svg` npm package. Cursor's is one colour and is drawn in the text colour; the rest keep their own colours. A new agent needs its mark added there and in `agent_mark` in `app.rs`.
+
 ## GitHub Actions
 
 - `ci.yml`, on every pull request and push to `main`: `cargo fmt --check`, then clippy with warnings as errors and the tests, on Windows and macOS.

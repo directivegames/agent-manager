@@ -99,17 +99,38 @@ gpui_kit::assets::icon_assets!(
         CornerDownRight,
         GitFork,
         IterationCw,
-        RefreshCw,
-        Sparkles
+        RefreshCw
     ]
 );
 
 /// Icons the app draws itself: the folder in the tree, filled, as in the
-/// other apps.
-const OWN_ICONS: &[(&str, &[u8])] = &[(
-    "icons/folder-solid.svg",
-    include_bytes!("../assets/icons/folder-solid.svg"),
-)];
+/// other apps, and each agent's own mark (see `assets/agents/LICENSE.txt`).
+const OWN_ICONS: &[(&str, &[u8])] = &[
+    (
+        "icons/folder-solid.svg",
+        include_bytes!("../assets/icons/folder-solid.svg"),
+    ),
+    (
+        "agents/claude.svg",
+        include_bytes!("../assets/agents/claude.svg"),
+    ),
+    (
+        "agents/codex.svg",
+        include_bytes!("../assets/agents/codex.svg"),
+    ),
+    (
+        "agents/cursor.svg",
+        include_bytes!("../assets/agents/cursor.svg"),
+    ),
+    (
+        "agents/gemini.svg",
+        include_bytes!("../assets/agents/gemini.svg"),
+    ),
+    (
+        "agents/antigravity.svg",
+        include_bytes!("../assets/agents/antigravity.svg"),
+    ),
+];
 
 /// GPUI Kit's default icons, [`ExtraIcons`] and [`OWN_ICONS`].
 struct AppAssets;
