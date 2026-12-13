@@ -6,6 +6,15 @@ The release workflow fails if the section is missing.
 ## Unreleased
 
 - Cursor, Gemini CLI and Antigravity sessions show too. Cursor sessions sit under the folder they worked in, found from Cursor's own records or on the disk. For the Antigravity app, whose conversations are encrypted, the documents it wrote are shown.
+- Tool results are folded to one line until you click them.
+- Oldest first or newest first, with the order in use lit.
+- The tokens a session used, and about what it would cost at API prices for Claude models.
+- Select and copy text in a transcript, and copy pictures from their right-click menu.
+- The open session reads itself again when it changes, and has a Refresh button.
+- Scroll bars on the tree and the transcript, and the yellow folder icon of the other Directive Games apps.
+- Right-click a folder or a session to show it in Explorer or Finder. Delete sessions, one or several picked with Ctrl or Shift, after a confirmation: they go to the Recycle Bin or the Trash.
+- An agent's row shows its setup: version, with an Update button when a newer one is out, user instructions, skills and user-wide memory.
+- A folder's row shows the project's memory files and skills.
 
 ## 0.2.0 (2026-12-13)
 

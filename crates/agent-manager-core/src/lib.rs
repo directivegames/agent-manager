@@ -1,15 +1,19 @@
 //! Agent Manager's logic and storage. No UI code and no GPUI dependency:
 //! everything that can be tested without a window lives here.
 
+pub mod agent_info;
 pub mod antigravity;
 pub mod claude;
+pub mod clipboard;
 pub mod codex;
 pub mod cursor;
 pub mod gemini;
 pub mod image;
 pub mod sessions;
 pub mod settings;
+pub mod trash;
 pub mod tree;
+pub mod usage;
 
 use std::path::PathBuf;
 

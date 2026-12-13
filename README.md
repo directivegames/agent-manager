@@ -12,7 +12,15 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
   - Antigravity: command-line conversations from `~/.gemini/antigravity-cli`, in full. The Antigravity app keeps its conversations encrypted, so for those only the documents it wrote (task, plan, walkthrough) are shown.
 - Child sessions under the session they came from: subagents, forks, sessions another session started or continued, the threads a Codex session spawned (approval reviews included), and the conversations an Antigravity conversation started.
 - A search box that narrows the tree by title, folder or agent, and keeps each match's parents.
-- The whole transcript of the session you pick: your prompts, the agent's replies and thinking, tool calls and their results, and pictures (pasted images and screenshots tools took).
+- The whole transcript of the session you pick: your prompts, the agent's replies and thinking, tool calls, and pictures (pasted images and screenshots tools took).
+  - Tool results are folded to one line ("Result · 12 lines"); click it to open the result.
+  - Oldest first or newest first: the two buttons at the top, with the one in use lit. The choice is kept.
+  - The tokens the session used and, for Claude models, about what it would cost at API prices. Claude Code, Codex and Gemini CLI record tokens; Cursor and Antigravity do not.
+  - Select text with the mouse and copy it with Ctrl+C (⌘C). Right-click a picture to copy it.
+  - The open session reads itself again when its file changes, so a running session grows as you watch. Refresh reads it at once.
+- An agent's own setup when you pick the agent's row: its version, with an Update button when a newer one is out (it runs the agent's own update command); its user instructions (Claude Code's `~/.claude/CLAUDE.md` and the files it imports, Codex's `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`); its skills; and its user-wide memory (Codex's memories, Gemini CLI's saved memories, Antigravity's knowledge items).
+- A project's own setup when you pick a folder: the memory files the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder).
+- Right-click a folder or a session to show it in Explorer (Finder on macOS), or a session to delete it.
 
 ## Keys
 
@@ -26,12 +34,15 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 | Page Up, Page Down | Scroll the transcript | Scroll a page |
 | Tab | Go to the transcript | Go back to the tree |
 | / or Ctrl+F (⌘F) | Search | Search |
+| Delete (⌘⌫) | Delete the session, or the picked ones | |
+
+Ctrl+click (⌘-click) picks several sessions, and Shift+click picks every session from the last click to this one, to delete them together.
 
 Ctrl (⌘ on macOS) with + and − makes the whole window larger or smaller, and Ctrl+0 puts it back to 100%, as in the other Directive Games apps. The status bar shows the size when it is not 100%; click it to put it back.
 
 In the search box, Enter or ↓ goes back to the tree and Esc clears the search.
 
-Agent Manager only reads these files; it never changes them.
+Agent Manager only reads these files, except when you delete a session. Then, after you confirm, it moves the session's files (with its subagents' files) to the Recycle Bin (the Trash on macOS), where you can restore them.
 
 ## Download
 

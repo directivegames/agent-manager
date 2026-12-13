@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod confirm;
 
 use agent_manager_core::settings::Settings;
 use gpui_kit::*;
@@ -92,14 +93,32 @@ actions!(agent_manager, [Quit]);
 // neither set draws blank.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
-    [CornerDownRight, GitFork, IterationCw, Sparkles]
+    [
+        ClockArrowDown,
+        ClockArrowUp,
+        CornerDownRight,
+        GitFork,
+        IterationCw,
+        RefreshCw,
+        Sparkles
+    ]
 );
 
-/// GPUI Kit's default icons and [`ExtraIcons`].
+/// Icons the app draws itself: the folder in the tree, filled, as in the
+/// other apps.
+const OWN_ICONS: &[(&str, &[u8])] = &[(
+    "icons/folder-solid.svg",
+    include_bytes!("../assets/icons/folder-solid.svg"),
+)];
+
+/// GPUI Kit's default icons, [`ExtraIcons`] and [`OWN_ICONS`].
 struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = OWN_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(std::borrow::Cow::Borrowed(bytes)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -109,6 +128,12 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        paths.extend(
+            OWN_ICONS
+                .iter()
+                .filter(|(name, _)| name.starts_with(path))
+                .map(|(name, _)| SharedString::from(*name)),
+        );
         paths.sort();
         paths.dedup();
         Ok(paths)

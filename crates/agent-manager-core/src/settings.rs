@@ -19,6 +19,8 @@ pub struct WindowPlace {
 #[serde(default)]
 pub struct Settings {
     pub window: Option<WindowPlace>,
+    /// Show a transcript with its newest part at the top.
+    pub newest_first: bool,
 }
 
 impl Settings {
@@ -64,6 +66,7 @@ mod tests {
                 width: 800.,
                 height: 600.,
             }),
+            newest_first: true,
         };
         settings.save(&file).unwrap();
         assert_eq!(Settings::load(&file), settings);

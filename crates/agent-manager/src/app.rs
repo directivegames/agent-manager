@@ -2,28 +2,44 @@
 //! child sessions) with a search box, the selected session's transcript at
 //! the right, and the status bar (dg-ui's, the same in every app): the
 //! update offer at the left, the session count, and the theme button at the
-//! right. The tree is driven from the keyboard as well as the mouse.
+//! right. The tree is driven from the keyboard as well as the mouse; Ctrl
+//! (Cmd) and Shift pick several sessions to delete at once. The open
+//! transcript reads itself again when its file changes.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use agent_manager_core::agent_info::{self, Info, Project, Skill};
+use agent_manager_core::clipboard;
 use agent_manager_core::image::{self as picture, Unshown};
-use agent_manager_core::sessions::{self, ChildKind, Entry, EntryKind, Role, SessionInfo};
+use agent_manager_core::sessions::{
+    self, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo,
+};
 use agent_manager_core::settings::{Settings, WindowPlace};
+use agent_manager_core::trash;
 use agent_manager_core::tree::{self, Move, NodeId, Row, RowKind, Tree};
+use agent_manager_core::usage::{self, Usage};
 use dg_ui::status_bar::StatusBar;
 use dg_ui::theme_button::ThemeButton;
 use dg_ui::update::UpdateStatus;
 use dg_ui::zoom::upx;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::base::{SelectableText, TextSelectionHandle};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+use crate::confirm::{Question, confirm};
 
 /// Height of one row in the session tree.
 const ROW_HEIGHT: f32 = 28.;
@@ -40,6 +56,16 @@ const TREE: &str = "SessionTree";
 const TRANSCRIPT: &str = "Transcript";
 /// How far Up and Down scroll the transcript.
 const LINE: f32 = 48.;
+/// The most skills or memory places an agent's panel lists.
+const MAX_LISTED: usize = 200;
+/// How often the open session's file is checked for changes.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The menu item that shows a file or folder in the system's file manager.
+const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in Explorer"
+};
 
 actions!(
     session_tree,
@@ -60,6 +86,7 @@ actions!(
         LineDown,
         Top,
         Bottom,
+        DeleteSessions,
     ]
 );
 
@@ -87,6 +114,8 @@ pub fn bind_keys(cx: &mut App) {
         // Page keys scroll the transcript from the tree too.
         KeyBinding::new("pageup", PageUp, tree),
         KeyBinding::new("pagedown", PageDown, tree),
+        KeyBinding::new("delete", DeleteSessions, tree),
+        KeyBinding::new("cmd-backspace", DeleteSessions, tree),
         KeyBinding::new("up", LineUp, transcript),
         KeyBinding::new("down", LineDown, transcript),
         KeyBinding::new("pageup", PageUp, transcript),
@@ -139,6 +168,52 @@ pub struct MainView {
     /// Give the tree the keys at the next render: the first one, and after
     /// a search hands them back.
     focus_tree: bool,
+    /// Sessions picked with Ctrl (Cmd) or Shift, by id. When there are any,
+    /// Delete acts on them rather than on the selected row.
+    marked: HashSet<String>,
+    /// The row a Shift-click picks from.
+    anchor: Option<usize>,
+    /// The open session's tokens and cost, when its agent records them.
+    usage: Option<Usage>,
+    /// Tool results shown open, by their place in the transcript.
+    unfolded: HashSet<usize>,
+    /// Text selected across the transcript's parts, for copying.
+    selection: TextSelectionHandle,
+    /// The open file's time and size when it was read, to see it change.
+    stamp: Option<(SystemTime, u64)>,
+    loading: bool,
+    _watch_task: Task<()>,
+    /// Each agent's setup, read when its row is first selected.
+    agents: HashMap<AgentKind, AgentPanel>,
+    /// Each project folder's skills and memory, by agent and folder.
+    projects: HashMap<(AgentKind, String), ProjectPanel>,
+    agent_scroll: ScrollHandle,
+}
+
+/// What a project folder's row shows at the right.
+#[derive(Default)]
+struct ProjectPanel {
+    project: Option<Project>,
+    _task: Option<Task<()>>,
+}
+
+/// What an agent's row shows at the right: its setup, and whether a newer
+/// version is out.
+#[derive(Default)]
+struct AgentPanel {
+    info: Option<Info>,
+    latest: Latest,
+    updating: bool,
+    _task: Option<Task<()>>,
+}
+
+/// The newest version of an agent, as far as the app knows.
+#[derive(Default)]
+enum Latest {
+    #[default]
+    Checking,
+    Known(Option<String>),
+    Failed(String),
 }
 
 impl MainView {
@@ -193,9 +268,52 @@ impl MainView {
             load_task: None,
             scanned_once: false,
             focus_tree: true,
+            marked: HashSet::new(),
+            anchor: None,
+            usage: None,
+            unfolded: HashSet::new(),
+            selection: TextSelectionHandle::new(String::new(), cx),
+            stamp: None,
+            loading: false,
+            _watch_task: Task::ready(()),
+            agents: HashMap::new(),
+            projects: HashMap::new(),
+            agent_scroll: ScrollHandle::new(),
         };
+        this._watch_task = this.watch(cx);
         this.scan(cx);
         this
+    }
+
+    /// Checks the open session's file every few seconds, off the UI thread,
+    /// and reads it again when it has changed.
+    fn watch(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_EVERY).await;
+                let Ok(path) = this.update(cx, |this, _| {
+                    (!this.loading && this.stamp.is_some())
+                        .then(|| this.opened_session().map(|s| s.path.clone()))
+                        .flatten()
+                }) else {
+                    return;
+                };
+                let Some(path) = path else {
+                    continue;
+                };
+                let stamp = cx.background_spawn(async move { stamp_of(&path) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if !this.loading && this.stamp.is_some() && this.stamp != stamp {
+                        this.reload(cx);
+                    }
+                });
+            }
+        })
+    }
+
+    fn opened_session(&self) -> Option<&SessionInfo> {
+        let &i = self.by_id.get(self.opened.as_ref()?)?;
+        self.sessions.get(i)
     }
 
     /// Finds the sessions again, off the UI thread.
@@ -293,10 +411,116 @@ impl MainView {
     fn select(&mut self, id: NodeId, cx: &mut Context<Self>) {
         self.selected = Some(id.clone());
         self.reveal();
-        if let NodeId::Session(_, session) = &id {
-            self.open(session.clone(), cx);
+        match &id {
+            NodeId::Session(_, session) => self.open(session.clone(), cx),
+            NodeId::Agent(agent) => {
+                self.agent_scroll.set_offset(Point::default());
+                if !self.agents.contains_key(agent) {
+                    self.read_agent(*agent, cx)
+                }
+            }
+            NodeId::Folder(agent, key) if key != tree::SCRATCH => {
+                self.agent_scroll.set_offset(Point::default());
+                if !self.projects.contains_key(&(*agent, key.clone())) {
+                    self.read_project(*agent, key.clone(), cx)
+                }
+            }
+            _ => {}
         }
         cx.notify();
+    }
+
+    /// Reads an agent's setup and asks for its newest version, off the UI
+    /// thread.
+    fn read_agent(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_spawn(async move { agent_info::read(agent) })
+                .await;
+            let installed = info.program.is_some();
+            let _ = this.update(cx, |this, cx| {
+                let panel = this.agents.entry(agent).or_default();
+                panel.info = Some(info);
+                cx.notify();
+            });
+            // Only an installed agent can be out of date.
+            let latest = if installed {
+                match cx
+                    .background_spawn(async move { agent_info::latest(agent) })
+                    .await
+                {
+                    Ok(version) => Latest::Known(version),
+                    Err(err) => Latest::Failed(format!("{err:#}")),
+                }
+            } else {
+                Latest::Known(None)
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.agents.entry(agent).or_default().latest = latest;
+                cx.notify();
+            });
+        });
+        let panel = self.agents.entry(agent).or_default();
+        panel.latest = Latest::Checking;
+        panel._task = Some(task);
+    }
+
+    /// Reads a project folder's skills and memory files, off the UI thread.
+    fn read_project(&mut self, agent: AgentKind, folder: String, cx: &mut Context<Self>) {
+        // Claude Code's memory sits next to the project's transcripts.
+        let memory = (agent == AgentKind::Claude)
+            .then(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.agent == agent && s.project == folder)
+                    .and_then(|s| agent_info::claude_memory_dir(&s.path))
+            })
+            .flatten();
+        let key = (agent, folder.clone());
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |this, cx| {
+                let project = cx
+                    .background_spawn(async move {
+                        agent_info::read_project(agent, Path::new(&folder), memory.as_deref())
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.projects.entry(key).or_default().project = Some(project);
+                    cx.notify();
+                });
+            }
+        });
+        self.projects.entry(key).or_default()._task = Some(task);
+    }
+
+    /// Runs the agent's own update command, then reads its setup again.
+    fn update_agent(&mut self, agent: AgentKind, command: Vec<String>, cx: &mut Context<Self>) {
+        let panel = self.agents.entry(agent).or_default();
+        if panel.updating {
+            return;
+        }
+        panel.updating = true;
+        self.status = format!("Running {}…", command.join(" ")).into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let shown = command.join(" ");
+            let result = cx
+                .background_spawn(async move { agent_info::update(&command) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(last) if last.is_empty() => format!("{shown}: done."),
+                    Ok(last) => format!("{shown}: {last}"),
+                    Err(err) => format!("{err:#}"),
+                }
+                .into();
+                this.agents.entry(agent).or_default().updating = false;
+                this.read_agent(agent, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reads the transcript of the session `id`, off the UI thread and only
@@ -311,25 +535,50 @@ impl MainView {
         self.opened = Some(id);
         self.transcript = Rc::new(Vec::new());
         self.transcript_list.reset(0);
+        self.usage = None;
+        self.unfolded.clear();
+        self.stamp = None;
+        self.load(session, false, cx);
+    }
+
+    /// Reads the open session again, keeping the place in it.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.opened_session().cloned() {
+            self.load(session, true, cx);
+        }
+    }
+
+    /// Reads a transcript and its usage off the UI thread. A new session
+    /// waits for the selection to rest on it; a reload (`keep`) does not.
+    fn load(&mut self, session: SessionInfo, keep: bool, cx: &mut Context<Self>) {
+        self.loading = true;
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(OPEN_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                this.status = format!("Reading {}…", session.title).into();
-                cx.notify();
-            });
+            if !keep {
+                cx.background_executor().timer(OPEN_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.status = format!("Reading {}…", session.title).into();
+                    cx.notify();
+                });
+            }
             let path = session.path.clone();
-            let result = cx
+            let (stamp, result, used) = cx
                 .background_spawn(async move {
-                    sessions::load(&session)
-                        .map(|entries| entries.into_iter().map(Shown::new).collect::<Vec<_>>())
+                    // The time and size before reading, so a change made
+                    // while reading is seen next time.
+                    let stamp = stamp_of(&session.path);
+                    let entries = sessions::load(&session)
+                        .map(|entries| entries.into_iter().map(Shown::new).collect::<Vec<_>>());
+                    (stamp, entries, usage::of(&session))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.loading = false;
                 match result {
                     Ok(entries) => {
                         this.status = format!("{} parts", entries.len()).into();
-                        this.transcript_list.reset(entries.len());
-                        this.transcript = Rc::new(entries);
+                        this.stamp = stamp;
+                        this.usage = used;
+                        this.show(entries, keep);
                     }
                     Err(err) => {
                         this.status = format!("{}: {err:#}", path.display()).into();
@@ -340,8 +589,187 @@ impl MainView {
         }));
     }
 
+    /// Puts a transcript on screen. When a reload only added parts, which
+    /// is how a running session grows, the place in it stays, and a view
+    /// that was at the newest part follows the new ones.
+    fn show(&mut self, entries: Vec<Shown>, keep: bool) {
+        let (old, new) = (self.transcript.len(), entries.len());
+        let newest_first = self.settings.newest_first;
+        if keep && old > 0 && new >= old {
+            let added = new - old;
+            if newest_first {
+                self.transcript_list.splice(0..0, added);
+                self.transcript_list.remeasure_items(added..added + 1);
+            } else {
+                let at_end = self.transcript_list.is_scrolled_to_end() == Some(true);
+                self.transcript_list.splice(old..old, added);
+                self.transcript_list.remeasure_items(old - 1..old);
+                if at_end {
+                    self.transcript_list.scroll_to_end();
+                }
+            }
+        } else {
+            self.transcript_list.reset(new);
+            self.unfolded.clear();
+        }
+        self.transcript = Rc::new(entries);
+    }
+
+    /// Shows the transcript oldest first or newest first, and remembers the
+    /// choice.
+    fn set_order(&mut self, newest_first: bool, cx: &mut Context<Self>) {
+        if self.settings.newest_first == newest_first {
+            return;
+        }
+        self.settings.newest_first = newest_first;
+        // A failed save only loses the choice.
+        let _ = self.settings.save(&Settings::default_file());
+        self.transcript_list.reset(self.transcript.len());
+        cx.notify();
+    }
+
+    /// Opens or closes a tool result, by its place in the transcript.
+    fn toggle_result(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.unfolded.remove(&ix) {
+            self.unfolded.insert(ix);
+        }
+        let shown = self.display_index(ix);
+        self.transcript_list.remeasure_items(shown..shown + 1);
+        cx.notify();
+    }
+
+    /// Puts a picture on the clipboard, off the UI thread: as PNG and as a
+    /// bitmap on Windows, with GPUI's copy elsewhere.
+    fn copy_picture(
+        &mut self,
+        picture: picture::Picture,
+        image: Arc<Image>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let shown = image.clone();
+            let result = cx
+                .background_spawn(async move {
+                    // The view's image holds the picture's only bytes.
+                    let picture = picture::Picture {
+                        bytes: Arc::from(shown.bytes()),
+                        ..picture
+                    };
+                    clipboard::copy_picture(&picture)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(true) => this.status = "Copied the picture.".into(),
+                    Ok(false) => {
+                        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                        this.status = "Copied the picture.".into();
+                    }
+                    Err(err) => this.status = format!("Copying the picture: {err:#}").into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Where the transcript's part `ix` is in the list on screen.
+    fn display_index(&self, ix: usize) -> usize {
+        if self.settings.newest_first {
+            self.transcript.len().saturating_sub(ix + 1)
+        } else {
+            ix
+        }
+    }
+
+    /// The sessions Delete acts on: those picked with Ctrl or Shift, or
+    /// else the selected session.
+    fn delete_targets(&self) -> Vec<SessionInfo> {
+        let ids: Vec<&String> = if self.marked.is_empty() {
+            match &self.selected {
+                Some(NodeId::Session(_, id)) => vec![id],
+                _ => Vec::new(),
+            }
+        } else {
+            self.marked.iter().collect()
+        };
+        ids.into_iter()
+            .filter_map(|id| self.by_id.get(id).map(|&i| self.sessions[i].clone()))
+            .collect()
+    }
+
+    /// Asks, then moves the chosen sessions' files to the Recycle Bin.
+    fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.delete_targets();
+        let bin = trash::NAME;
+        let (title, body) = match targets.as_slice() {
+            [] => return,
+            [one] => (
+                "Delete this session?".to_string(),
+                format!(
+                    "\u{201c}{}\u{201d} will be moved to the {bin}, with its \
+                     subagents' files. You can restore it from there.",
+                    one.title
+                ),
+            ),
+            many => (
+                format!("Delete {} sessions?", many.len()),
+                format!(
+                    "These {} sessions will be moved to the {bin}, with their \
+                     subagents' files. You can restore them from there.",
+                    many.len()
+                ),
+            ),
+        };
+        let view = cx.entity().downgrade();
+        confirm(
+            Question {
+                title: title.into(),
+                body: body.into(),
+                ok: "Delete".into(),
+                danger: true,
+            },
+            window,
+            cx,
+            move |_, cx| {
+                let targets = targets.clone();
+                let _ = view.update(cx, |this, cx| this.delete(targets, cx));
+            },
+        );
+    }
+
+    fn delete(&mut self, targets: Vec<SessionInfo>, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = targets.iter().flat_map(sessions::files).collect();
+        let count = targets.len();
+        if targets.iter().any(|s| self.opened.as_ref() == Some(&s.id)) {
+            self.opened = None;
+            self.stamp = None;
+            self.transcript = Rc::new(Vec::new());
+            self.transcript_list.reset(0);
+        }
+        self.marked.clear();
+        self.status = format!("Deleting {}…", plural(count, "session")).into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { trash::move_to_trash(&files) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.scan(cx);
+                this.status = match result {
+                    Ok(()) => format!("Moved {} to the {}.", plural(count, "session"), trash::NAME),
+                    Err(err) => format!("{err:#}"),
+                }
+                .into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// A key press in the tree.
     fn go(&mut self, mv: Move, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked.clear();
         // Up from the first row goes to the search box.
         if mv == Move::Up && self.rows.first().map(|r| &r.id) == self.selected.as_ref() {
             self.focus_search(&FocusSearch, window, cx);
@@ -405,18 +833,72 @@ impl MainView {
     }
 
     /// A click on a row: select it, and fold or unfold an agent or folder,
-    /// or a session that was already selected.
-    fn click_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// or a session that was already selected. Ctrl (Cmd) picks or unpicks
+    /// a session, and Shift picks the sessions from the last click to this
+    /// one, to delete them together.
+    fn click_row(
+        &mut self,
+        ix: usize,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.tree_focus, cx);
         let Some(row) = self.rows.get(ix).cloned() else {
             return;
         };
+        let session_id = |row: &Row| match &row.id {
+            NodeId::Session(_, id) => Some(id.clone()),
+            _ => None,
+        };
+        if modifiers.shift
+            && let Some(anchor) = self.anchor
+        {
+            let (from, to) = (anchor.min(ix), anchor.max(ix));
+            self.marked = self.rows[from..=to.min(self.rows.len() - 1)]
+                .iter()
+                .filter_map(session_id)
+                .collect();
+            self.select(row.id.clone(), cx);
+            return;
+        }
+        if modifiers.secondary(cx)
+            && let Some(id) = session_id(&row)
+        {
+            if self.marked.is_empty()
+                && let Some(NodeId::Session(_, current)) = &self.selected
+            {
+                self.marked.insert(current.clone());
+            }
+            if !self.marked.remove(&id) {
+                self.marked.insert(id);
+            }
+            self.anchor = Some(ix);
+            self.select(row.id.clone(), cx);
+            return;
+        }
+        self.marked.clear();
+        self.anchor = Some(ix);
         let toggle = row.expandable
             && (!matches!(row.kind, RowKind::Session { .. })
                 || self.selected.as_ref() == Some(&row.id));
         self.select(row.id.clone(), cx);
         if toggle {
             self.set_expanded(row.id, !row.expanded, cx);
+        }
+    }
+
+    /// A right-click on a row selects it first, unless it is one of the
+    /// picked sessions, so the menu acts on what was clicked.
+    fn right_click_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return;
+        };
+        let picked = matches!(&row.id, NodeId::Session(_, id) if self.marked.contains(id));
+        if !picked {
+            self.marked.clear();
+            self.anchor = Some(ix);
+            self.select(row.id, cx);
         }
     }
 
@@ -482,6 +964,9 @@ impl MainView {
                     .on_action(
                         cx.listener(|this, _: &PageDown, _, cx| this.scroll_transcript(1., 0., cx)),
                     )
+                    .on_action(cx.listener(|this, _: &DeleteSessions, window, cx| {
+                        this.ask_delete(window, cx)
+                    }))
                     .child(
                         uniform_list(
                             "rows",
@@ -495,7 +980,9 @@ impl MainView {
                         )
                         .track_scroll(&self.tree_scroll)
                         .size_full(),
-                    ),
+                    )
+                    .relative()
+                    .child(scrollbar("tree-scrollbar", &self.tree_scroll)),
             )
             .child(
                 div()
@@ -505,7 +992,7 @@ impl MainView {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .child("↑↓ move · ←→ fold · ⌫ parent · / search · Tab transcript"),
+                    .child("↑↓ move · ←→ fold · / search · Tab transcript · Ctrl pick"),
             )
     }
 
@@ -525,7 +1012,8 @@ impl MainView {
             theme.primary,
         );
         let row = &self.rows[ix];
-        let is_selected = self.selected.as_ref() == Some(&row.id);
+        let is_selected = self.selected.as_ref() == Some(&row.id)
+            || matches!(&row.id, NodeId::Session(_, id) if self.marked.contains(id));
 
         let chevron = div().w(upx(14.)).flex_none().when(row.expandable, |d| {
             d.child(
@@ -539,10 +1027,10 @@ impl MainView {
             )
         });
 
-        let (icon, name, meta, badge): (Option<IconName>, String, String, Option<&str>) =
+        let (icon, name, meta, badge): (Option<Icon>, String, String, Option<&str>) =
             match &row.kind {
                 RowKind::Agent { agent, folders } => (
-                    Some(IconName::Sparkles),
+                    Some(Icon::new(IconName::Sparkles).text_color(accent)),
                     agent.label().to_string(),
                     plural(*folders, "folder"),
                     None,
@@ -554,11 +1042,11 @@ impl MainView {
                     ..
                 } => (
                     Some(if *scratch {
-                        IconName::Inbox
-                    } else if row.expanded {
-                        IconName::FolderOpen
+                        Icon::new(IconName::Inbox).text_color(muted)
                     } else {
-                        IconName::Folder
+                        Icon::empty()
+                            .path("icons/folder-solid.svg")
+                            .text_color(folder_color())
                     }),
                     name.clone(),
                     sessions.to_string(),
@@ -567,11 +1055,14 @@ impl MainView {
                 RowKind::Session { index, children } => {
                     let session = &self.sessions[*index];
                     let kind = session.child_kind();
-                    let icon = kind.map(|k| match k {
-                        ChildKind::Subagent => IconName::Bot,
-                        ChildKind::Fork => IconName::GitFork,
-                        ChildKind::Started => IconName::CornerDownRight,
-                        ChildKind::Continued => IconName::IterationCw,
+                    let icon = kind.map(|k| {
+                        Icon::new(match k {
+                            ChildKind::Subagent => IconName::Bot,
+                            ChildKind::Fork => IconName::GitFork,
+                            ChildKind::Started => IconName::CornerDownRight,
+                            ChildKind::Continued => IconName::IterationCw,
+                        })
+                        .text_color(muted)
                     });
                     let age = sessions::age(session.modified, now);
                     let meta = if *children > 0 {
@@ -615,13 +1106,7 @@ impl MainView {
                         }
                     })),
             )
-            .when_some(icon, |d, icon| {
-                d.child(Icon::new(icon).size(upx(14.)).text_color(if is_top {
-                    accent
-                } else {
-                    muted
-                }))
-            })
+            .when_some(icon, |d, icon| d.child(icon.size(upx(14.))))
             .child(
                 div()
                     .flex_1()
@@ -646,7 +1131,447 @@ impl MainView {
                 )
             })
             .child(div().flex_none().text_xs().text_color(muted).child(meta))
-            .on_click(cx.listener(move |this, _, window, cx| this.click_row(ix, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_row(ix, event.modifiers(), window, cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| this.right_click_row(ix, cx)),
+            )
+            .context_menu(self.row_menu(ix, cx))
+            .into_any_element()
+    }
+
+    /// The right-click menu of row `ix`: show a folder or a session's file
+    /// in the file manager, and delete sessions.
+    fn row_menu(
+        &self,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let view = cx.entity().downgrade();
+        let row = self.rows[ix].clone();
+        let session = match &row.kind {
+            RowKind::Session { index, .. } => Some(self.sessions[*index].path.clone()),
+            _ => None,
+        };
+        let folder = match &row.kind {
+            RowKind::Folder { path, .. } => Some(PathBuf::from(path)).filter(|p| p.is_dir()),
+            _ => None,
+        };
+        move |mut menu, _, cx| {
+            if let Some(folder) = folder.clone() {
+                menu = menu.item(
+                    PopupMenuItem::new(REVEAL)
+                        .on_click(move |_, _, cx| cx.open_with_system(&folder)),
+                );
+            }
+            if let Some(file) = session.clone() {
+                menu = menu.item(
+                    PopupMenuItem::new(REVEAL).on_click(move |_, _, cx| cx.reveal_path(&file)),
+                );
+                let count = view
+                    .upgrade()
+                    .map(|v| v.read(cx).delete_targets().len())
+                    .unwrap_or(1);
+                let label = if count > 1 {
+                    format!("Delete {count} sessions…")
+                } else {
+                    "Delete…".to_string()
+                };
+                let view = view.clone();
+                menu = menu.separator().item(PopupMenuItem::new(label).on_click(
+                    move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.ask_delete(window, cx));
+                    },
+                ));
+            }
+            menu
+        }
+    }
+
+    /// An agent's setup: its version, with an offer to update when a newer
+    /// one is out, its user instructions, its skills and its memory.
+    fn render_agent(&self, agent: AgentKind, folders: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let panel = self.agents.get(&agent);
+        let info = panel.and_then(|p| p.info.as_ref());
+        let count = self.sessions.iter().filter(|s| s.agent == agent).count();
+        let heading = |text: String| heading(text, muted);
+
+        // The version, and an offer to update.
+        let mut version = h_flex().gap_2().text_sm().flex_wrap();
+        match info {
+            None => version = version.child(div().text_color(muted).child("Reading…")),
+            Some(info) => match (&info.program, &info.version) {
+                (None, _) if agent == AgentKind::Antigravity => {
+                    version = version.child(
+                        div()
+                            .text_color(muted)
+                            .child("Antigravity is an app and updates itself."),
+                    )
+                }
+                (None, _) => {
+                    version = version.child(div().text_color(muted).child(format!(
+                        "{} is not installed, or not on the PATH.",
+                        agent.label()
+                    )))
+                }
+                (Some(_), None) => {
+                    version = version.child(
+                        div()
+                            .text_color(muted)
+                            .child("Installed, but it did not say its version."),
+                    )
+                }
+                (Some(_), Some(installed)) => {
+                    version = version.child(format!("Version {installed}"));
+                    let latest = panel.map(|p| &p.latest);
+                    let updating = panel.is_some_and(|p| p.updating);
+                    match latest {
+                        Some(Latest::Checking) | None => {
+                            version = version
+                                .child(div().text_color(muted).child("· checking for a newer one…"))
+                        }
+                        Some(Latest::Known(Some(latest)))
+                            if agent_info::is_newer(latest, installed) =>
+                        {
+                            version = version.child(
+                                div()
+                                    .text_color(theme.warning)
+                                    .child(format!("· {latest} is out")),
+                            );
+                            match agent_info::update_command(agent, info) {
+                                Some(command) => {
+                                    let label = if updating { "Updating…" } else { "Update" };
+                                    version = version.child(
+                                        Button::new("update-agent")
+                                            .label(label)
+                                            .primary()
+                                            .small()
+                                            .disabled(updating)
+                                            .tooltip(format!("Runs {}", command.join(" ")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_agent(agent, command.clone(), cx)
+                                            })),
+                                    )
+                                }
+                                None => {
+                                    version = version.child(div().text_color(muted).child(format!(
+                                        "· update it from the {} app",
+                                        agent.app_name()
+                                    )))
+                                }
+                            }
+                        }
+                        Some(Latest::Known(Some(_))) => {
+                            version = version.child(div().text_color(muted).child("· the newest"))
+                        }
+                        Some(Latest::Known(None)) => {}
+                        Some(Latest::Failed(err)) => {
+                            version = version.child(
+                                div()
+                                    .text_color(muted)
+                                    .child(format!("· could not check for a newer one: {err}")),
+                            )
+                        }
+                    }
+                }
+            },
+        }
+
+        let mut body = v_flex().w_full().min_w_0().px_4().pb_4();
+        if let Some(info) = info {
+            // User instructions.
+            body = body.child(heading("User instructions".into()));
+            if let Some(why) = info.elsewhere {
+                body = body.child(div().text_sm().text_color(muted).child(why));
+            }
+            for (i, note) in info.instructions.iter().enumerate() {
+                let path = note.path.display().to_string();
+                body = body.child(
+                    reveal_menu(format!("note-{i}").into(), note.path.clone())
+                        .pt_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .font_family(theme.mono_font_family.clone())
+                        .child(path),
+                );
+                let text = match &note.text {
+                    None => div().text_sm().text_color(muted).child("(not there)"),
+                    Some(text) if text.trim().is_empty() => {
+                        div().text_sm().text_color(muted).child("(empty)")
+                    }
+                    Some(text) => div()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .bg(theme.muted)
+                        .p_2()
+                        .rounded_md()
+                        .child(
+                            SelectableText::with_handle(
+                                ("instructions", i),
+                                self.selection.clone(),
+                                text.trim_end().to_string(),
+                            )
+                            .document_order(i as u64),
+                        ),
+                };
+                body = body.child(div().pt_1().pb_2().child(text));
+            }
+
+            body = body.child(heading(format!("Skills · {}", info.skills.len())));
+            if info.skills.is_empty() {
+                body = body.child(div().text_sm().text_color(muted).child("No skills."));
+            }
+            body = body.children(skill_rows(&info.skills, "skill", muted));
+
+            // Memory.
+            body = body.child(heading(format!(
+                "Memory · {} in {}",
+                plural(info.notes(), "note"),
+                plural(info.memory.len(), "place")
+            )));
+            if let Some(why) = info.memory_elsewhere {
+                body = body.child(div().text_sm().text_color(muted).child(why));
+            } else if info.memory.is_empty() {
+                body = body.child(div().text_sm().text_color(muted).child("No memory notes."));
+            }
+            for (i, place) in info.memory.iter().take(MAX_LISTED).enumerate() {
+                body = body.child(
+                    reveal_menu(format!("memory-{i}").into(), place.path.clone())
+                        .flex()
+                        .gap_2()
+                        .py(upx(2.))
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(place.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(plural(place.notes, "note")),
+                        ),
+                );
+            }
+        }
+
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(agent.label()),
+                            )
+                            .child(
+                                Button::new("read-agent")
+                                    .icon(IconName::RefreshCw)
+                                    .label("Refresh")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Read the agent's setup and check its version again")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.read_agent(agent, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} · {}",
+                        plural(folders, "folder"),
+                        plural(count, "session")
+                    )))
+                    .child(version),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        v_flex()
+                            .id("agent-info")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agent_scroll)
+                            .child(body.flex_none()),
+                    )
+                    .child(scrollbar("agent-scrollbar", &self.agent_scroll)),
+            )
+            .into_any_element()
+    }
+
+    /// A project folder's own skills and memory files, for one agent.
+    fn render_project(
+        &self,
+        agent: AgentKind,
+        name: &str,
+        path: &str,
+        sessions: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let project = self
+            .projects
+            .get(&(agent, path.to_string()))
+            .and_then(|p| p.project.as_ref());
+        let mut body = v_flex().w_full().min_w_0().px_4().pb_4();
+        match project {
+            None => body = body.child(div().pt_4().text_sm().text_color(muted).child("Reading…")),
+            Some(project) => {
+                body = body.child(heading(
+                    match project.memory_elsewhere {
+                        Some(_) => "Memory".to_string(),
+                        None => format!("Memory · {}", plural(project.memory.len(), "file")),
+                    },
+                    muted,
+                ));
+                if let Some(why) = project.memory_elsewhere {
+                    body = body.child(div().text_sm().text_color(muted).child(why));
+                } else if project.memory.is_empty() {
+                    body = body.child(div().text_sm().text_color(muted).child(
+                        match &project.memory_dir {
+                            Some(dir) => format!("No memory files in {}.", dir.display()),
+                            None => "No memory files.".to_string(),
+                        },
+                    ));
+                } else if let Some(dir) = &project.memory_dir {
+                    body = body.child(
+                        reveal_menu("memory-dir".into(), dir.clone())
+                            .pb_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(theme.mono_font_family.clone())
+                            .child(dir.display().to_string()),
+                    );
+                }
+                for (i, file) in project.memory.iter().take(MAX_LISTED).enumerate() {
+                    body = body.child(
+                        reveal_menu(format!("memory-file-{i}").into(), file.path.clone())
+                            .w_full()
+                            .min_w_0()
+                            .py_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(file.name.clone()),
+                            )
+                            .when(!file.description.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .line_clamp(2)
+                                        .child(file.description.clone()),
+                                )
+                            }),
+                    );
+                }
+                if project.memory.len() > MAX_LISTED {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("and {} more", project.memory.len() - MAX_LISTED)),
+                    );
+                }
+
+                body = body.child(heading(format!("Skills · {}", project.skills.len()), muted));
+                if project.skills.is_empty() {
+                    let dirs: Vec<String> = project
+                        .skill_dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect();
+                    body = body.child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(format!("No skills in {}.", dirs.join(" or "))),
+                    );
+                }
+                body = body.children(skill_rows(&project.skills, "project-skill", muted));
+            }
+        }
+        let folder = path.to_string();
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(
+                v_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name.to_string()),
+                            )
+                            .child(
+                                Button::new("read-project")
+                                    .icon(IconName::RefreshCw)
+                                    .label("Refresh")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Read the project's skills and memory again")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.read_project(agent, folder.clone(), cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} · {path} · {}",
+                        agent.label(),
+                        plural(sessions, "session")
+                    ))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        v_flex()
+                            .id("project-info")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.agent_scroll)
+                            .child(body.flex_none()),
+                    )
+                    .child(scrollbar("project-scrollbar", &self.agent_scroll)),
+            )
             .into_any_element()
     }
 
@@ -669,11 +1594,18 @@ impl MainView {
         let session = match &row.kind {
             RowKind::Session { index, .. } => &self.sessions[*index],
             RowKind::Agent { agent, folders } => {
-                return empty(format!(
-                    "{}: {}. Press → to open, ← to fold.",
-                    agent.label(),
-                    plural(*folders, "folder")
-                ));
+                return self.render_agent(*agent, *folders, cx);
+            }
+            RowKind::Folder {
+                path,
+                sessions,
+                scratch: false,
+                name,
+            } => {
+                let NodeId::Folder(agent, _) = &row.id else {
+                    unreachable!("a folder row has a folder id")
+                };
+                return self.render_project(*agent, name, path, *sessions, cx);
             }
             RowKind::Folder { path, sessions, .. } => {
                 return empty(format!(
@@ -695,6 +1627,13 @@ impl MainView {
             format!("{} · ", session.project)
         };
         let transcript = self.transcript.clone();
+        let newest_first = self.settings.newest_first;
+        let stats = self.usage.as_ref().map(describe_usage);
+        let parts = EntryParts {
+            view: cx.entity().downgrade(),
+            selection: self.selection.clone(),
+            unfolded: Rc::new(self.unfolded.clone()),
+        };
         v_flex()
             .flex_1()
             .h_full()
@@ -728,15 +1667,57 @@ impl MainView {
                         )
                     })
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(session.title.clone()),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(session.title.clone()),
+                            )
+                            .child({
+                                // Two buttons, the order shown lit: one that
+                                // flipped its own label would be unclear.
+                                let view = cx.entity().downgrade();
+                                ButtonGroup::new("order")
+                                    .outline()
+                                    .small()
+                                    .child(
+                                        Button::new("oldest-first")
+                                            .icon(IconName::ClockArrowDown)
+                                            .label("Oldest first")
+                                            .selected(!newest_first),
+                                    )
+                                    .child(
+                                        Button::new("newest-first")
+                                            .icon(IconName::ClockArrowUp)
+                                            .label("Newest first")
+                                            .selected(newest_first),
+                                    )
+                                    .on_click(move |clicked: &Vec<usize>, _, cx| {
+                                        let newest = clicked.first() == Some(&1);
+                                        let _ = view.update(cx, |this, cx| this.set_order(newest, cx));
+                                    })
+                            })
+                            .child(
+                                Button::new("reload")
+                                    .icon(IconName::RefreshCw)
+                                    .label("Refresh")
+                                    .ghost()
+                                    .small()
+                                    .tooltip("Read the session again. It also reads itself again when it changes.")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                            ),
                     )
                     .child(div().text_xs().text_color(muted).child(format!(
                         "{} · {folder}{}",
                         agent.label(),
                         session.path.display()
-                    ))),
+                    )))
+                    .when_some(stats, |d, stats| {
+                        d.child(div().text_xs().text_color(muted).child(stats))
+                    }),
             )
             .child(
                 div()
@@ -775,12 +1756,19 @@ impl MainView {
                         cx.notify();
                     }))
                     .child(
-                        list(self.transcript_list.clone(), move |ix, _, cx| {
-                            render_entry(&transcript[ix], cx).into_any_element()
+                        list(self.transcript_list.clone(), move |shown, _, cx| {
+                            let ix = if newest_first {
+                                transcript.len() - 1 - shown
+                            } else {
+                                shown
+                            };
+                            render_entry(&transcript[ix], ix, shown, &parts, cx)
                         })
                         .size_full()
                         .px_4(),
-                    ),
+                    )
+                    .relative()
+                    .child(scrollbar("transcript-scrollbar", &self.transcript_list)),
             )
             .into_any_element()
     }
@@ -823,9 +1811,26 @@ fn plural(n: usize, noun: &str) -> String {
     }
 }
 
+/// What the transcript's rows share: the view, for clicks; the selection
+/// that spans the parts, for copying; and the tool results shown open.
+struct EntryParts {
+    view: WeakEntity<MainView>,
+    selection: TextSelectionHandle,
+    unfolded: Rc<HashSet<usize>>,
+}
+
 /// One part of the transcript: a label line (who, what, when) and its body:
-/// text, or a picture scaled down to fit.
-fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
+/// text that can be selected and copied, or a picture scaled down to fit,
+/// with a menu to copy it. A tool result shows only its label until it is
+/// clicked. `ix` is the part's place in the transcript and `shown` its
+/// place on screen.
+fn render_entry(
+    shown: &Shown,
+    ix: usize,
+    on_screen: usize,
+    parts: &EntryParts,
+    cx: &App,
+) -> AnyElement {
     let entry = &shown.entry;
     let theme = cx.theme();
     let muted = theme.muted_foreground;
@@ -838,6 +1843,11 @@ fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
     // Text bodies: plain, in italics (thinking) or as code (tools).
     let text = |body: &str, italic: bool, mono: bool| {
         let empty = body.is_empty();
+        let body = if empty {
+            "(empty)".to_string()
+        } else {
+            body.to_string()
+        };
         div()
             .text_sm()
             .when(mono, |d| {
@@ -849,48 +1859,68 @@ fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
             })
             .when(italic || empty, |d| d.text_color(muted))
             .when(italic, |d| d.italic())
-            .child(if empty {
-                "(empty)".to_string()
-            } else {
-                body.to_string()
-            })
+            .child(
+                SelectableText::with_handle(("text", ix), parts.selection.clone(), body)
+                    .document_order(on_screen as u64),
+            )
             .into_any_element()
     };
+    let mut folded = None;
     let ((label, accent), body) = match &entry.kind {
-        EntryKind::Text(body) => (who(false), text(body, false, false)),
-        EntryKind::Thinking(body) => (("Thinking".to_string(), muted), text(body, true, false)),
+        EntryKind::Text(body) => (who(false), Some(text(body, false, false))),
+        EntryKind::Thinking(body) => (
+            ("Thinking".to_string(), muted),
+            Some(text(body, true, false)),
+        ),
         EntryKind::ToolUse { name, input } => (
             (format!("Tool · {name}"), theme.info),
-            text(input, false, true),
+            Some(text(input, false, true)),
         ),
         EntryKind::ToolResult { output, is_error } => {
+            let open = parts.unfolded.contains(&ix);
+            folded = Some(open);
+            let lines = output.lines().count().max(1);
             let head = if *is_error {
-                ("Error".to_string(), theme.danger)
+                (format!("Error · {}", plural(lines, "line")), theme.danger)
             } else {
-                ("Result".to_string(), muted)
+                (format!("Result · {}", plural(lines, "line")), muted)
             };
-            (head, text(output, false, true))
+            (head, open.then(|| text(output, false, true)))
         }
         EntryKind::Image { picture, from_tool } => {
             let (label, accent) = who(*from_tool);
             let (w, h) = (picture.width as f32, picture.height as f32);
             let scale = (PICTURE_MAX.0 / w).min(PICTURE_MAX.1 / h).min(1.);
             let (w, h) = (w * scale, h * scale);
+            let image = shown.picture.clone();
+            let view = parts.view.clone();
+            let copied = picture.clone();
             // Sized from the file's header, so the row does not change
-            // height when the picture has been decoded.
+            // height when the picture has been decoded. A pane narrower
+            // than the picture shrinks it, with space above and below.
             let frame = div()
+                .id(("picture", ix))
                 .w(upx(w + 2.))
+                .max_w_full()
                 .h(upx(h + 2.))
                 .border_1()
                 .border_color(theme.border)
                 .rounded_md()
                 .overflow_hidden()
-                .when_some(shown.picture.clone(), |d, image| {
-                    d.child(
-                        img(image)
-                            .w(upx(w))
-                            .h(upx(h))
-                            .object_fit(ObjectFit::Contain),
+                .when_some(image.clone(), |d, image| {
+                    d.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                })
+                .context_menu(move |menu, _, _| {
+                    let Some(image) = image.clone() else {
+                        return menu;
+                    };
+                    let (view, picture) = (view.clone(), copied.clone());
+                    menu.item(
+                        PopupMenuItem::new("Copy picture").on_click(move |_, _, cx| {
+                            let (picture, image) = (picture.clone(), image.clone());
+                            let _ =
+                                view.update(cx, |this, cx| this.copy_picture(picture, image, cx));
+                        }),
                     )
                 });
             (
@@ -898,7 +1928,7 @@ fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
                     format!("{label} · {} × {}", picture.width, picture.height),
                     accent,
                 ),
-                frame.into_any_element(),
+                Some(frame.into_any_element()),
             )
         }
         EntryKind::Unshown { why, from_tool } => {
@@ -907,34 +1937,156 @@ fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
                 Unshown::TooLarge => "A picture too large to show.".to_string(),
                 Unshown::Broken => "A picture that could not be read.".to_string(),
             };
-            (who(*from_tool), text(&why, true, false))
+            (who(*from_tool), Some(text(&why, true, false)))
         }
     };
     // RFC 3339: the time of day is characters 11 to 19.
     let time = entry.timestamp.get(11..19).unwrap_or("").to_string();
+    let head = h_flex()
+        .id(("head", ix))
+        .gap_1()
+        .text_xs()
+        .when_some(folded, |d, open| {
+            let view = parts.view.clone();
+            d.cursor_pointer()
+                .hover(|s| s.underline())
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(upx(12.))
+                    .text_color(accent),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| this.toggle_result(ix, cx));
+                })
+        })
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(label),
+        )
+        .child(div().pl_1().text_color(muted).child(time));
     v_flex()
         .py_2()
         .gap_1()
-        .child(
-            h_flex()
-                .gap_2()
-                .text_xs()
+        .child(head)
+        .when_some(body, |d, body| {
+            d.child(
+                div()
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(accent.opacity(0.5))
+                    .child(body),
+            )
+        })
+        .into_any_element()
+}
+
+/// The open session's tokens and cost on one line:
+/// `claude-opus-5-5 · 182k in · 9.4k out · 1.2M cache read · ≈ $1.84`.
+fn describe_usage(usage: &Usage) -> String {
+    let mut parts = vec![usage.models.join(", ")];
+    parts.push(format!("{} in", usage::tokens(usage.input)));
+    parts.push(format!("{} out", usage::tokens(usage.output)));
+    if usage.cache_read > 0 {
+        parts.push(format!("{} cache read", usage::tokens(usage.cache_read)));
+    }
+    if usage.cache_write > 0 {
+        parts.push(format!("{} cache write", usage::tokens(usage.cache_write)));
+    }
+    parts.push(plural(usage.replies, "reply").replace("replys", "replies"));
+    if let Some(cost) = usage.cost {
+        parts.push(format!("\u{2248} ${cost:.2} at API prices"));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" · ")
+}
+
+/// A section's heading in the agent and project panels.
+fn heading(text: String, muted: Hsla) -> Div {
+    div()
+        .pt_4()
+        .pb_1()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(muted)
+        .child(text.to_uppercase())
+}
+
+/// An element whose right-click menu shows `path` in the file manager.
+fn reveal_menu(id: SharedString, path: PathBuf) -> ContextMenu<Stateful<Div>> {
+    div().id(id).context_menu(move |menu, _, _| {
+        let path = path.clone();
+        menu.item(PopupMenuItem::new(REVEAL).on_click(move |_, _, cx| cx.reveal_path(&path)))
+    })
+}
+
+/// Skills, each a name and a two-line description. Few enough to draw
+/// each, but a cap keeps it so.
+fn skill_rows(skills: &[Skill], id: &str, muted: Hsla) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = skills
+        .iter()
+        .take(MAX_LISTED)
+        .enumerate()
+        .map(|(i, skill)| {
+            reveal_menu(format!("{id}-{i}").into(), skill.path.clone())
+                .w_full()
+                .min_w_0()
+                .py_1()
                 .child(
                     div()
+                        .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(accent)
-                        .child(label),
+                        .child(skill.name.clone()),
                 )
-                .child(div().text_color(muted).child(time)),
-        )
-        .child(
+                .when(!skill.description.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .line_clamp(2)
+                            .child(skill.description.clone()),
+                    )
+                })
+                .into_any_element()
+        })
+        .collect();
+    if skills.len() > MAX_LISTED {
+        rows.push(
             div()
-                .pl_2()
-                .border_l_2()
-                .border_color(accent.opacity(0.5))
-                .child(body),
-        )
-        .into_any_element()
+                .text_xs()
+                .text_color(muted)
+                .child(format!("and {} more", skills.len() - MAX_LISTED))
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
+/// A vertical scroll bar over its parent, which must be `relative`. Always
+/// shown, so the length of a list and the place in it can be seen.
+fn scrollbar<H: ScrollbarHandle + Clone>(id: &'static str, handle: &H) -> Div {
+    div().absolute().inset_0().child(
+        Scrollbar::vertical(handle)
+            .id(id)
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout(),
+    )
+}
+
+/// The time and size of a file or folder, to see it change.
+fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// The folder icon's yellow, as in Explorer and the other apps.
+fn folder_color() -> Hsla {
+    hsla(42. / 360., 0.92, 0.62, 1.)
 }
 
 /// Where the window opens: where it was last time, or in the middle of the

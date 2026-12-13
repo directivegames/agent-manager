@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde_json::Value;
 
+use crate::usage::Usage;
+
 use crate::claude::{MAX_TEXT, MAX_TOOL_INPUT, MAX_TOOL_OUTPUT, tool_input};
 use crate::image;
 use crate::sessions::{
@@ -147,6 +149,38 @@ fn thread_names(index: &Path) -> HashMap<String, String> {
 }
 
 /// A rollout file's text, decompressed if it is a `.zst` file.
+/// The tokens a thread used: Codex writes the running total after each
+/// reply, so the last total counts. Its input count includes cached input.
+pub fn usage_file(path: &Path) -> Result<Usage> {
+    let mut usage = Usage::default();
+    let mut total = None;
+    for line in BufReader::new(open(path)?).split(b'\n') {
+        let line = line.with_context(|| format!("reading {}", path.display()))?;
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let payload = record.get("payload").unwrap_or(&Value::Null);
+        match (kind(&record), kind(payload)) {
+            ("turn_context", _) => usage.model(text_of(payload, "model").unwrap_or("")),
+            ("event_msg", "token_count") => {
+                if let Some(sum) = payload.pointer("/info/total_token_usage") {
+                    total = Some(sum.clone());
+                    usage.replies += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sum) = total {
+        let n = |key: &str| sum.get(key).and_then(Value::as_u64).unwrap_or(0);
+        usage.cache_read = n("cached_input_tokens");
+        usage.cache_write = n("cache_write_input_tokens");
+        usage.input = n("input_tokens").saturating_sub(usage.cache_read + usage.cache_write);
+        usage.output = n("output_tokens");
+    }
+    Ok(usage)
+}
+
 fn open(path: &Path) -> Result<Box<dyn Read>> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     if path.extension().is_some_and(|ext| ext == "zst") {

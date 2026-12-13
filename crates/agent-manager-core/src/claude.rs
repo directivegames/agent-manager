@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde_json::Value;
 
+use crate::usage::Usage;
+
 use crate::image::{self, Unshown};
 
 use crate::sessions::{
@@ -261,6 +263,67 @@ pub fn load_file(path: &Path, sidechain: bool) -> Result<Vec<Entry>> {
         }
     }
     Ok(entries)
+}
+
+/// The tokens a session's replies used. Claude Code writes a reply once per
+/// part (text, tool call), each with the reply's usage: the last line of a
+/// reply counts.
+pub fn usage_file(path: &Path) -> Result<Usage> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut replies: Vec<(String, Value)> = Vec::new();
+    for record in records(&bytes) {
+        let Some(message) = record.get("message") else {
+            continue;
+        };
+        let Some(used) = message.get("usage") else {
+            continue;
+        };
+        let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+        let model = message.get("model").and_then(Value::as_str).unwrap_or("");
+        let reply = serde_json::json!({ "model": model, "usage": used });
+        match replies
+            .iter_mut()
+            .find(|(seen, _)| !id.is_empty() && seen == id)
+        {
+            Some(slot) => slot.1 = reply,
+            None => replies.push((id.to_string(), reply)),
+        }
+    }
+    let mut usage = Usage::default();
+    let mut cost = Some(0.);
+    for (_, reply) in &replies {
+        let model = reply["model"].as_str().unwrap_or("");
+        // Claude Code's own notes ("<synthetic>") cost nothing.
+        if model.starts_with('<') {
+            continue;
+        }
+        let used = &reply["usage"];
+        let n = |key: &str| used.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let write = n("cache_creation_input_tokens");
+        let write_1h = used
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(write);
+        usage.model(model);
+        usage.replies += 1;
+        usage.input += n("input_tokens");
+        usage.output += n("output_tokens");
+        usage.cache_read += n("cache_read_input_tokens");
+        usage.cache_write += write;
+        cost = cost
+            .zip(crate::usage::claude_cost(
+                model,
+                n("input_tokens"),
+                n("output_tokens"),
+                n("cache_read_input_tokens"),
+                write - write_1h,
+                write_1h,
+            ))
+            .map(|(a, b)| a + b);
+    }
+    usage.cost = cost.filter(|_| usage.replies > 0);
+    Ok(usage)
 }
 
 fn file_stem(path: &Path) -> String {

@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde_json::Value;
 
+use crate::usage::Usage;
+
 use crate::claude::{MAX_TEXT, MAX_TOOL_OUTPUT, tool_input};
 use crate::image::{self, Unshown};
 use crate::sessions::{
@@ -326,6 +328,25 @@ pub fn load_file(path: &Path) -> Result<Vec<Entry>> {
         entries_of(message, &mut entries);
     }
     Ok(entries)
+}
+
+/// The tokens a session's replies used, from the counts Gemini CLI keeps
+/// with each reply. Its input count includes cached input.
+pub fn usage_file(path: &Path) -> Result<Usage> {
+    let conversation = Conversation::read(path)?;
+    let mut usage = Usage::default();
+    for (_, message) in &conversation.messages {
+        let Some(tokens) = message.get("tokens") else {
+            continue;
+        };
+        let n = |key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
+        usage.model(text_of(message, "model").unwrap_or(""));
+        usage.replies += 1;
+        usage.cache_read += n("cached");
+        usage.input += n("input").saturating_sub(n("cached"));
+        usage.output += n("output") + n("thoughts");
+    }
+    Ok(usage)
 }
 
 /// Adds the parts of the transcript one message holds.

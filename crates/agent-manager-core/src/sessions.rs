@@ -2,7 +2,7 @@
 //! sessions, and the transcript of one. Each agent (Claude Code, Codex,
 //! Cursor, Gemini CLI, Antigravity) turns its own files into these types.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -195,6 +195,57 @@ pub fn load(session: &SessionInfo) -> Result<Vec<Entry>> {
     }
 }
 
+/// The files and folders that hold `session`, for Delete: its transcript,
+/// and the folder beside it where the agent keeps its subagents, tool
+/// output and other parts. Some may not exist.
+pub fn files(session: &SessionInfo) -> Vec<PathBuf> {
+    let path = &session.path;
+    let subagent = session.child_kind() == Some(ChildKind::Subagent);
+    let with_ext = |ext: &str| path.with_extension(ext);
+    match session.agent {
+        // `<id>.jsonl` and the `<id>` folder; a subagent's `.meta.json`.
+        AgentKind::Claude if subagent => vec![path.clone(), with_ext("meta.json")],
+        AgentKind::Claude => vec![path.clone(), with_ext("")],
+        AgentKind::Codex => vec![path.clone()],
+        // `<id>/<id>.jsonl`, with the subagents in `<id>/subagents`.
+        AgentKind::Cursor => match path.parent() {
+            Some(dir) if !subagent && dir.file_name() == path.file_stem() => {
+                vec![dir.to_path_buf()]
+            }
+            _ => vec![path.clone()],
+        },
+        // The chat file, and `chats/<session id>` with its subagents.
+        AgentKind::Gemini => {
+            let mut found = vec![path.clone()];
+            if !subagent && let Some(chats) = path.parent() {
+                found.push(chats.join(&session.id));
+            }
+            found
+        }
+        // `brain/<id>` (the transcript is in it), the app's encrypted
+        // conversation, and its title.
+        AgentKind::Antigravity => {
+            let brain = if path.is_dir() {
+                Some(path.as_path())
+            } else {
+                path.ancestors()
+                    .find(|a| a.file_name().is_some_and(|n| *n == *session.id))
+            };
+            let Some(brain) = brain else {
+                return vec![path.clone()];
+            };
+            let mut found = vec![brain.to_path_buf()];
+            if let Some(root) = brain.parent().and_then(Path::parent) {
+                let id = &session.id;
+                found.push(root.join("conversations").join(format!("{id}.pb")));
+                found.push(root.join("conversations").join(format!("{id}.db")));
+                found.push(root.join("annotations").join(format!("{id}.pbtxt")));
+            }
+            found
+        }
+    }
+}
+
 /// Whether `session` matches what the user typed in the search box: every
 /// word must appear in the title, the project or the agent's name, in any
 /// case.
@@ -289,6 +340,66 @@ pub fn cut(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn session(agent: AgentKind, id: &str, path: &str, parent: Option<ChildKind>) -> SessionInfo {
+        SessionInfo {
+            agent,
+            id: id.into(),
+            path: PathBuf::from(path),
+            project: String::new(),
+            title: String::new(),
+            modified: SystemTime::UNIX_EPOCH,
+            size: 0,
+            parent: parent.map(|k| ("p".to_string(), k)),
+        }
+    }
+
+    #[test]
+    fn delete_takes_each_agents_files_for_a_session() {
+        let files = |s: SessionInfo| files(&s);
+        assert_eq!(
+            files(session(AgentKind::Claude, "s", "/p/s.jsonl", None)),
+            [PathBuf::from("/p/s.jsonl"), PathBuf::from("/p/s")]
+        );
+        assert_eq!(
+            files(session(
+                AgentKind::Claude,
+                "a",
+                "/p/s/subagents/agent-a.jsonl",
+                Some(ChildKind::Subagent)
+            )),
+            [
+                PathBuf::from("/p/s/subagents/agent-a.jsonl"),
+                PathBuf::from("/p/s/subagents/agent-a.meta.json")
+            ]
+        );
+        assert_eq!(
+            files(session(AgentKind::Cursor, "c", "/t/c/c.jsonl", None)),
+            [PathBuf::from("/t/c")]
+        );
+        assert_eq!(
+            files(session(
+                AgentKind::Gemini,
+                "g1",
+                "/chats/session-1.json",
+                None
+            )),
+            [
+                PathBuf::from("/chats/session-1.json"),
+                PathBuf::from("/chats/g1")
+            ]
+        );
+        let path = "/ag/brain/x/.system_generated/logs/transcript_full.jsonl";
+        assert_eq!(
+            files(session(AgentKind::Antigravity, "x", path, None)),
+            [
+                PathBuf::from("/ag/brain/x"),
+                PathBuf::from("/ag/conversations/x.pb"),
+                PathBuf::from("/ag/conversations/x.db"),
+                PathBuf::from("/ag/annotations/x.pbtxt")
+            ]
+        );
+    }
 
     #[test]
     fn age_reads_as_words() {
