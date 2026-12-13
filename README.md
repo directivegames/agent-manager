@@ -18,23 +18,24 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
   - The tokens the session used and, for Claude models, about what it would cost at API prices. Claude Code, Codex and Gemini CLI record tokens; Cursor and Antigravity do not.
   - Select text with the mouse and copy it with Ctrl+C (⌘C). Right-click a picture to copy it.
   - The open session reads itself again when its file changes, so a running session grows as you watch. Refresh reads it at once.
-- An agent's own setup when you pick the agent's row: its version, with an Update button when a newer one is out (it runs the agent's own update command); its user instructions (Claude Code's `~/.claude/CLAUDE.md` and the files it imports, Codex's `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`); its skills; and its user-wide memory (Codex's memories, Gemini CLI's saved memories, Antigravity's knowledge items).
-- A project's own setup when you pick a folder: the memory files the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder).
+- An agent's own setup when you pick the agent's row: its version, with an Update button when a newer one is out (it runs the agent's own update command); its user instructions (Claude Code's `~/.claude/CLAUDE.md` and the files it imports, Codex's `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`); its skills, numbered and grouped by the folder they come from, including `~/.agents/skills`, which Codex, Gemini CLI, Cursor and Antigravity share; and its user-wide memory, when it keeps any (Codex's memories, Gemini CLI's saved memories, Antigravity's knowledge items).
+- A project's own setup when you pick a folder: the memory notes the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder).
+- Skills and memory start folded: click a section to open it, and a skill or memory note to see it as Markdown. Show in Explorer (Show in Finder on a Mac) opens each skills folder and the memory folder.
 - Right-click a folder or a session to show it in Explorer (Finder on macOS), or a session to delete it.
 
 ## Keys
 
-| Key | In the tree | In the transcript |
-|---|---|---|
-| ↑ ↓ | Move | Scroll a little |
-| ← → | Fold, unfold, go to the parent or the first child | |
-| Backspace | Go to the parent | |
-| Enter, Space | Fold or unfold | Space: next page |
-| Home, End | First or last row | Top or bottom |
-| Page Up, Page Down | Scroll the transcript | Scroll a page |
-| Tab | Go to the transcript | Go back to the tree |
-| / or Ctrl+F (⌘F) | Search | Search |
-| Delete (⌘⌫) | Delete the session, or the picked ones | |
+| Key | In the tree | In the transcript | In an agent or folder panel |
+|---|---|---|---|
+| ↑ ↓ | Move | Move from part to part, scrolling through a long one first | Move between sections, skills, notes and files |
+| ← → | Fold, unfold, go to the parent or the first child | Fold or open a tool result | Fold or open; ← from inside goes back to the section |
+| Backspace | Go to the parent | | |
+| Enter, Space | Fold or unfold | Enter: fold or open a tool result. Space: next page | Fold or open |
+| Home, End | First or last row | Top or bottom | First or last |
+| Page Up, Page Down | Scroll the transcript | Scroll a page | Scroll a page |
+| Tab | Go to the pane at the right | Go back to the tree (Esc too) | Go back to the tree (Esc too) |
+| / or Ctrl+F (⌘F) | Search | Search | Search |
+| Delete (⌘⌫) | Delete the session, or the picked ones | | |
 
 Ctrl+click (⌘-click) picks several sessions, and Shift+click picks every session from the last click to this one, to delete them together.
 

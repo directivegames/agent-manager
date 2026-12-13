@@ -13,8 +13,11 @@ The release workflow fails if the section is missing.
 - The open session reads itself again when it changes, and has a Refresh button.
 - Scroll bars on the tree and the transcript, and the yellow folder icon of the other Directive Games apps.
 - Right-click a folder or a session to show it in Explorer or Finder. Delete sessions, one or several picked with Ctrl or Shift, after a confirmation: they go to the Recycle Bin or the Trash.
-- An agent's row shows its setup: version, with an Update button when a newer one is out, user instructions, skills and user-wide memory.
-- A folder's row shows the project's memory files and skills.
+- An agent's row shows its setup: version, with an Update button when a newer one is out, user instructions as Markdown, skills and user-wide memory.
+- A folder's row shows the project's memory notes and skills.
+- Skills and memory start folded; skills are numbered and grouped by folder, and each skill and memory note opens to a Markdown preview. Show in Explorer buttons open the folders.
+- The keys move through the agent and folder panels, and from part to part in a transcript, where Enter opens a tool result.
+- The selected row in the tree, and the part or item the keys are on, are lit in a clearer blue.
 
 ## 0.2.0 (2026-12-13)
 

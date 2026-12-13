@@ -6,6 +6,7 @@
 //! (Cmd) and Shift pick several sessions to delete at once. The open
 //! transcript reads itself again when its file changes.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use agent_manager_core::agent_info::{self, Info, Project, Skill};
+use agent_manager_core::agent_info::{self, Info, Memory, Project, SkillDir};
 use agent_manager_core::clipboard;
 use agent_manager_core::image::{self as picture, Unshown};
 use agent_manager_core::sessions::{
@@ -33,6 +34,7 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -54,6 +56,7 @@ const PICTURE_MAX: (f32, f32) = (720., 540.);
 /// The key contexts of the tree and of the transcript, for their keys.
 const TREE: &str = "SessionTree";
 const TRANSCRIPT: &str = "Transcript";
+const PANEL: &str = "Panel";
 /// How far Up and Down scroll the transcript.
 const LINE: f32 = 48.;
 /// The most skills or memory places an agent's panel lists.
@@ -94,6 +97,7 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     let tree = Some(TREE);
     let transcript = Some(TRANSCRIPT);
+    let panel = Some(PANEL);
     let find = if cfg!(target_os = "macos") {
         "cmd-f"
     } else {
@@ -127,6 +131,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", SwitchPane, transcript),
         KeyBinding::new("escape", SwitchPane, transcript),
         KeyBinding::new("/", FocusSearch, transcript),
+        KeyBinding::new("enter", Toggle, transcript),
+        KeyBinding::new("right", Right, transcript),
+        KeyBinding::new("left", Left, transcript),
+        KeyBinding::new("up", Up, panel),
+        KeyBinding::new("down", Down, panel),
+        KeyBinding::new("home", First, panel),
+        KeyBinding::new("end", Last, panel),
+        KeyBinding::new("left", Left, panel),
+        KeyBinding::new("right", Right, panel),
+        KeyBinding::new("enter", Toggle, panel),
+        KeyBinding::new("space", Toggle, panel),
+        KeyBinding::new("pageup", PageUp, panel),
+        KeyBinding::new("pagedown", PageDown, panel),
+        KeyBinding::new("tab", SwitchPane, panel),
+        KeyBinding::new("escape", SwitchPane, panel),
+        KeyBinding::new("/", FocusSearch, panel),
         KeyBinding::new(find, FocusSearch, None),
     ]);
 }
@@ -153,6 +173,21 @@ pub struct MainView {
     selected: Option<NodeId>,
     tree_focus: FocusHandle,
     transcript_focus: FocusHandle,
+    /// The agent or project panel, when it shows.
+    panel_focus: FocusHandle,
+    /// The panel stop the keys are on, by its key.
+    panel_cursor: Option<String>,
+    /// The panel's stops as last drawn, for the keys to move through.
+    panel_items: RefCell<Vec<PanelItem>>,
+    /// Whether the panel had the keys when last drawn.
+    panel_focused: Cell<bool>,
+    /// Scroll the cursor's stop to the top at the next frame, once it has
+    /// opened, so what it opened shows.
+    /// Counts the frames left: the first is laid out with the panel's old
+    /// height, which keeps the scroll short of the top.
+    panel_reveal: Cell<u8>,
+    /// The transcript part the keys are on, by its place on screen.
+    entry_cursor: Option<usize>,
     tree_scroll: UniformListScrollHandle,
     /// The session whose transcript is shown, by id.
     opened: Option<String>,
@@ -177,6 +212,8 @@ pub struct MainView {
     usage: Option<Usage>,
     /// Tool results shown open, by their place in the transcript.
     unfolded: HashSet<usize>,
+    /// The open sections and memory notes of the agent and project panels.
+    panel_open: HashSet<String>,
     /// Text selected across the transcript's parts, for copying.
     selection: TextSelectionHandle,
     /// The open file's time and size when it was read, to see it change.
@@ -259,6 +296,12 @@ impl MainView {
             selected: None,
             tree_focus,
             transcript_focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
+            panel_cursor: None,
+            panel_items: RefCell::new(Vec::new()),
+            panel_focused: Cell::new(false),
+            panel_reveal: Cell::new(0),
+            entry_cursor: None,
             tree_scroll: UniformListScrollHandle::new(),
             opened: None,
             transcript: Rc::new(Vec::new()),
@@ -272,6 +315,7 @@ impl MainView {
             anchor: None,
             usage: None,
             unfolded: HashSet::new(),
+            panel_open: HashSet::new(),
             selection: TextSelectionHandle::new(String::new(), cx),
             stamp: None,
             loading: false,
@@ -414,12 +458,14 @@ impl MainView {
         match &id {
             NodeId::Session(_, session) => self.open(session.clone(), cx),
             NodeId::Agent(agent) => {
+                self.panel_cursor = None;
                 self.agent_scroll.set_offset(Point::default());
                 if !self.agents.contains_key(agent) {
                     self.read_agent(*agent, cx)
                 }
             }
             NodeId::Folder(agent, key) if key != tree::SCRATCH => {
+                self.panel_cursor = None;
                 self.agent_scroll.set_offset(Point::default());
                 if !self.projects.contains_key(&(*agent, key.clone())) {
                     self.read_project(*agent, key.clone(), cx)
@@ -537,6 +583,7 @@ impl MainView {
         self.transcript_list.reset(0);
         self.usage = None;
         self.unfolded.clear();
+        self.entry_cursor = None;
         self.stamp = None;
         self.load(session, false, cx);
     }
@@ -809,14 +856,90 @@ impl MainView {
     }
 
     /// Tab: the keys go from the tree to the transcript and back.
+    /// Tab: from the tree to the pane at the right (the transcript, or the
+    /// agent or project panel), and back.
     fn switch_pane(&mut self, _: &SwitchPane, window: &mut Window, cx: &mut Context<Self>) {
-        let to = if self.tree_focus.is_focused(window) {
-            &self.transcript_focus
+        if !self.tree_focus.is_focused(window) {
+            window.focus(&self.tree_focus, cx);
+        } else if self.shows_panel() {
+            window.focus(&self.panel_focus, cx);
+            if self.panel_cursor.is_none() {
+                self.panel_step(0, cx);
+            }
         } else {
-            &self.tree_focus
-        };
-        window.focus(to, cx);
+            window.focus(&self.transcript_focus, cx);
+        }
         cx.notify();
+    }
+
+    /// Whether the right shows an agent or project panel.
+    fn shows_panel(&self) -> bool {
+        matches!(
+            self.selected_row().map(|r| &r.kind),
+            Some(RowKind::Agent { .. } | RowKind::Folder { scratch: false, .. })
+        )
+    }
+
+    /// ↑ and ↓ in the transcript: move to the part before or after, but
+    /// first scroll through a part taller than the screen.
+    fn step_entry(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.transcript_list.item_count();
+        if count == 0 {
+            return;
+        }
+        let view = self.transcript_list.viewport_bounds();
+        let seen = |ix: usize| {
+            self.transcript_list
+                .bounds_for_item(ix)
+                .filter(|b| b.bottom() > view.top() && b.top() < view.bottom())
+        };
+        let Some((current, bounds)) = self
+            .entry_cursor
+            .filter(|&ix| ix < count)
+            .and_then(|ix| Some((ix, seen(ix)?)))
+        else {
+            // The cursor is off screen: start from the top part on screen.
+            self.entry_cursor = Some(self.transcript_list.logical_scroll_top().item_ix);
+            cx.notify();
+            return;
+        };
+        if down && bounds.bottom() > view.bottom() + px(1.) {
+            return self.scroll_transcript(0., 1., cx);
+        }
+        if !down && bounds.top() < view.top() - px(1.) {
+            return self.scroll_transcript(0., -1., cx);
+        }
+        let next = if down {
+            (current + 1).min(count - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        self.entry_cursor = Some(next);
+        self.transcript_list.scroll_to_reveal_item(next);
+        cx.notify();
+    }
+
+    /// Enter, → and ← in the transcript: open or fold the tool result the
+    /// cursor is on.
+    fn fold_entry(&mut self, open: Option<bool>, cx: &mut Context<Self>) {
+        let Some(shown) = self.entry_cursor else {
+            return;
+        };
+        let len = self.transcript.len();
+        if shown >= len {
+            return;
+        }
+        let ix = if self.settings.newest_first {
+            len - 1 - shown
+        } else {
+            shown
+        };
+        if !matches!(self.transcript[ix].entry.kind, EntryKind::ToolResult { .. }) {
+            return;
+        }
+        if open.is_none_or(|open| open != self.unfolded.contains(&ix)) {
+            self.toggle_result(ix, cx);
+        }
     }
 
     /// Scrolls the transcript by `pages` screens and `lines` lines.
@@ -992,7 +1115,7 @@ impl MainView {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .child("↑↓ move · ←→ fold · / search · Tab transcript · Ctrl pick"),
+                    .child("↑↓ move · ←→ fold · / search · Tab right pane · Ctrl pick"),
             )
     }
 
@@ -1004,8 +1127,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (active, hover, muted, muted_bg, accent) = (
-            theme.list_active,
+        let (hover, muted, muted_bg, accent) = (
             theme.list_hover,
             theme.muted_foreground,
             theme.muted,
@@ -1090,8 +1212,7 @@ impl MainView {
             .items_center()
             .gap_1p5()
             .cursor_pointer()
-            .when(is_selected && focused, |d| d.bg(active))
-            .when(is_selected && !focused, |d| d.bg(hover))
+            .when(is_selected, |d| d.bg(cursor_bg(cx, focused)))
             .when(!is_selected, |d| d.hover(|s| s.bg(hover)))
             .child(
                 chevron
@@ -1198,7 +1319,6 @@ impl MainView {
         let panel = self.agents.get(&agent);
         let info = panel.and_then(|p| p.info.as_ref());
         let count = self.sessions.iter().filter(|s| s.agent == agent).count();
-        let heading = |text: String| heading(text, muted);
 
         // The version, and an offer to update.
         let mut version = h_flex().gap_2().text_sm().flex_wrap();
@@ -1281,148 +1401,109 @@ impl MainView {
             },
         }
 
-        let mut body = v_flex().w_full().min_w_0().px_4().pb_4();
+        let mut body = PanelBody::default();
         if let Some(info) = info {
-            // User instructions.
-            body = body.child(heading("User instructions".into()));
+            // User instructions, each file a stop for the keys.
+            let first = info.instructions.first().map(|n| n.path.clone());
+            body.add(
+                h_flex()
+                    .pt_4()
+                    .pb_1()
+                    .gap_2()
+                    .child(section_title("User instructions").flex_1())
+                    .when_some(first.filter(|p| p.exists()), |row, path| {
+                        row.child(reveal_button("reveal-instructions".into(), path, false))
+                    }),
+            );
             if let Some(why) = info.elsewhere {
-                body = body.child(div().text_sm().text_color(muted).child(why));
+                body.add(div().text_sm().text_color(muted).child(why));
             }
             for (i, note) in info.instructions.iter().enumerate() {
-                let path = note.path.display().to_string();
-                body = body.child(
-                    reveal_menu(format!("note-{i}").into(), note.path.clone())
-                        .pt_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .child(path),
-                );
+                let key = format!("{}/note/{}", agent.label(), note.path.display());
                 let text = match &note.text {
                     None => div().text_sm().text_color(muted).child("(not there)"),
                     Some(text) if text.trim().is_empty() => {
                         div().text_sm().text_color(muted).child("(empty)")
                     }
                     Some(text) => div()
-                        .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .bg(theme.muted)
-                        .p_2()
+                        .p_3()
                         .rounded_md()
-                        .child(
-                            SelectableText::with_handle(
-                                ("instructions", i),
-                                self.selection.clone(),
-                                text.trim_end().to_string(),
-                            )
-                            .document_order(i as u64),
-                        ),
-                };
-                body = body.child(div().pt_1().pb_2().child(text));
-            }
-
-            body = body.child(heading(format!("Skills · {}", info.skills.len())));
-            if info.skills.is_empty() {
-                body = body.child(div().text_sm().text_color(muted).child("No skills."));
-            }
-            body = body.children(skill_rows(&info.skills, "skill", muted));
-
-            // Memory.
-            body = body.child(heading(format!(
-                "Memory · {} in {}",
-                plural(info.notes(), "note"),
-                plural(info.memory.len(), "place")
-            )));
-            if let Some(why) = info.memory_elsewhere {
-                body = body.child(div().text_sm().text_color(muted).child(why));
-            } else if info.memory.is_empty() {
-                body = body.child(div().text_sm().text_color(muted).child("No memory notes."));
-            }
-            for (i, place) in info.memory.iter().take(MAX_LISTED).enumerate() {
-                body = body.child(
-                    reveal_menu(format!("memory-{i}").into(), place.path.clone())
-                        .flex()
-                        .gap_2()
-                        .py(upx(2.))
+                        .border_1()
+                        .border_color(theme.border)
                         .text_sm()
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(place.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(plural(place.notes, "note")),
+                            TextView::markdown(
+                                SharedString::from(format!("instructions-{i}")),
+                                text.trim().to_string(),
+                            )
+                            .selectable(true),
                         ),
-                );
+                };
+                let lit = self.cursor_frame(&key, cx);
+                let row = div()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        reveal_menu(format!("note-{i}").into(), note.path.clone())
+                            .px_1()
+                            .py(upx(2.))
+                            .rounded_md()
+                            .when_some(lit, |d, bg| d.bg(bg))
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(theme.mono_font_family.clone())
+                            .child(note.path.display().to_string()),
+                    )
+                    .child(div().pt_1().pb_2().child(text));
+                body.add_item(key, None, false, row);
+            }
+
+            let key = agent.label().to_string();
+            self.skills_section(&mut body, &key, &info.skills, cx);
+            if let Some(memory) = &info.memory {
+                self.memory_section(&mut body, &key, memory, cx);
             }
         }
 
-        v_flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
+        let header = v_flex()
+            .px_4()
+            .py_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(border)
             .child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(border)
+                h_flex()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(agent.label()),
-                            )
-                            .child(
-                                Button::new("read-agent")
-                                    .icon(IconName::RefreshCw)
-                                    .label("Refresh")
-                                    .ghost()
-                                    .small()
-                                    .tooltip("Read the agent's setup and check its version again")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.read_agent(agent, cx);
-                                        cx.notify();
-                                    })),
-                            ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(agent.label()),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} · {}",
-                        plural(folders, "folder"),
-                        plural(count, "session")
-                    )))
-                    .child(version),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
                     .child(
-                        v_flex()
-                            .id("agent-info")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.agent_scroll)
-                            .child(body.flex_none()),
-                    )
-                    .child(scrollbar("agent-scrollbar", &self.agent_scroll)),
+                        Button::new("read-agent")
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh")
+                            .ghost()
+                            .small()
+                            .tooltip("Read the agent's setup and check its version again")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.read_agent(agent, cx);
+                                cx.notify();
+                            })),
+                    ),
             )
-            .into_any_element()
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{} · {}",
+                plural(folders, "folder"),
+                plural(count, "session")
+            )))
+            .child(version);
+        self.panel_frame("agent-info", header, body, cx)
     }
 
-    /// A project folder's own skills and memory files, for one agent.
+    /// A project folder's own skills and memory notes, for one agent.
     fn render_project(
         &self,
         agent: AgentKind,
@@ -1437,126 +1518,104 @@ impl MainView {
             .projects
             .get(&(agent, path.to_string()))
             .and_then(|p| p.project.as_ref());
-        let mut body = v_flex().w_full().min_w_0().px_4().pb_4();
+        let mut body = PanelBody::default();
         match project {
-            None => body = body.child(div().pt_4().text_sm().text_color(muted).child("Reading…")),
+            None => body.add(div().pt_4().text_sm().text_color(muted).child("Reading…")),
             Some(project) => {
-                body = body.child(heading(
-                    match project.memory_elsewhere {
-                        Some(_) => "Memory".to_string(),
-                        None => format!("Memory · {}", plural(project.memory.len(), "file")),
-                    },
-                    muted,
-                ));
-                if let Some(why) = project.memory_elsewhere {
-                    body = body.child(div().text_sm().text_color(muted).child(why));
-                } else if project.memory.is_empty() {
-                    body = body.child(div().text_sm().text_color(muted).child(
-                        match &project.memory_dir {
-                            Some(dir) => format!("No memory files in {}.", dir.display()),
-                            None => "No memory files.".to_string(),
-                        },
-                    ));
-                } else if let Some(dir) = &project.memory_dir {
-                    body = body.child(
-                        reveal_menu("memory-dir".into(), dir.clone())
-                            .pb_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .font_family(theme.mono_font_family.clone())
-                            .child(dir.display().to_string()),
-                    );
+                let key = format!("{}:{path}", agent.label());
+                if let Some(memory) = &project.memory {
+                    self.memory_section(&mut body, &key, memory, cx);
                 }
-                for (i, file) in project.memory.iter().take(MAX_LISTED).enumerate() {
-                    body = body.child(
-                        reveal_menu(format!("memory-file-{i}").into(), file.path.clone())
-                            .w_full()
-                            .min_w_0()
-                            .py_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(file.name.clone()),
-                            )
-                            .when(!file.description.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .line_clamp(2)
-                                        .child(file.description.clone()),
-                                )
-                            }),
-                    );
-                }
-                if project.memory.len() > MAX_LISTED {
-                    body = body.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("and {} more", project.memory.len() - MAX_LISTED)),
-                    );
-                }
-
-                body = body.child(heading(format!("Skills · {}", project.skills.len()), muted));
-                if project.skills.is_empty() {
-                    let dirs: Vec<String> = project
-                        .skill_dirs
-                        .iter()
-                        .map(|d| d.display().to_string())
-                        .collect();
-                    body = body.child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(format!("No skills in {}.", dirs.join(" or "))),
-                    );
-                }
-                body = body.children(skill_rows(&project.skills, "project-skill", muted));
+                self.skills_section(&mut body, &key, &project.skills, cx);
             }
         }
         let folder = path.to_string();
+        let header = v_flex()
+            .px_4()
+            .py_3()
+            .gap_1()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name.to_string()),
+                    )
+                    .child(
+                        Button::new("read-project")
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh")
+                            .ghost()
+                            .small()
+                            .tooltip("Read the project's skills and memory again")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.read_project(agent, folder.clone(), cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{} · {path} · {}",
+                agent.label(),
+                plural(sessions, "session")
+            )));
+        self.panel_frame("project-info", header, body, cx)
+    }
+
+    /// The agent or project panel around its header and body: it takes the
+    /// keys, scrolls, and remembers its stops for the keys to move through.
+    fn panel_frame(
+        &self,
+        id: &'static str,
+        header: impl IntoElement,
+        body: PanelBody,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reveal = self.panel_reveal.get();
+        if reveal > 0
+            && let Some(key) = &self.panel_cursor
+            && let Some(item) = body.items.iter().find(|i| &i.key == key)
+        {
+            self.agent_scroll.scroll_to_top_of_item(item.child);
+            self.panel_reveal.set(reveal - 1);
+            if reveal > 1 {
+                cx.notify();
+            }
+        }
+        *self.panel_items.borrow_mut() = body.items;
         v_flex()
             .flex_1()
             .h_full()
             .min_w_0()
-            .child(
-                v_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name.to_string()),
-                            )
-                            .child(
-                                Button::new("read-project")
-                                    .icon(IconName::RefreshCw)
-                                    .label("Refresh")
-                                    .ghost()
-                                    .small()
-                                    .tooltip("Read the project's skills and memory again")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.read_project(agent, folder.clone(), cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} · {path} · {}",
-                        agent.label(),
-                        plural(sessions, "session")
-                    ))),
+            .track_focus(&self.panel_focus)
+            .key_context(PANEL)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.panel_focus, cx);
+                    cx.notify();
+                }),
             )
+            .on_action(cx.listener(Self::switch_pane))
+            .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.panel_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.panel_step(1, cx)))
+            .on_action(cx.listener(|this, _: &First, _, cx| this.panel_go(0, cx)))
+            .on_action(cx.listener(|this, _: &Last, _, cx| {
+                let last = this.panel_items.borrow().len().saturating_sub(1);
+                this.panel_go(last, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Right, _, cx| this.panel_open(true, cx)))
+            .on_action(cx.listener(|this, _: &Left, _, cx| this.panel_open(false, cx)))
+            .on_action(cx.listener(|this, _: &Toggle, _, cx| this.panel_toggle(cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.panel_page(-1., cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.panel_page(1., cx)))
+            .child(header)
             .child(
                 div()
                     .flex_1()
@@ -1564,18 +1623,338 @@ impl MainView {
                     .relative()
                     .child(
                         v_flex()
-                            .id("project-info")
+                            .id(id)
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.agent_scroll)
-                            .child(body.flex_none()),
+                            .px_4()
+                            .pb_4()
+                            .children(body.children),
                     )
-                    .child(scrollbar("project-scrollbar", &self.agent_scroll)),
+                    .child(scrollbar("panel-scrollbar", &self.agent_scroll)),
             )
             .into_any_element()
     }
 
-    fn render_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The panel's stop under the cursor, by its place in the panel.
+    fn panel_index(&self) -> Option<usize> {
+        let key = self.panel_cursor.as_ref()?;
+        self.panel_items.borrow().iter().position(|i| &i.key == key)
+    }
+
+    /// Puts the panel's cursor on a stop and scrolls it into view.
+    fn panel_go(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let item = self.panel_items.borrow().get(ix).cloned();
+        if let Some(item) = item {
+            self.panel_cursor = Some(item.key);
+            self.agent_scroll.scroll_to_item(item.child);
+            cx.notify();
+        }
+    }
+
+    fn panel_step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let count = self.panel_items.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let ix = match self.panel_index() {
+            Some(ix) => (ix as isize + by).clamp(0, count as isize - 1) as usize,
+            None => 0,
+        };
+        self.panel_go(ix, cx);
+    }
+
+    /// → opens the stop, or goes into it when it is open; ← closes it, or
+    /// goes back to the section it is in.
+    fn panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(ix) = self.panel_index() else {
+            return self.panel_step(0, cx);
+        };
+        let items = self.panel_items.borrow().clone();
+        let item = &items[ix];
+        let is_open = self.panel_open.contains(&item.key);
+        if open {
+            if item.opens && !is_open {
+                self.toggle_opened(&item.key.clone(), cx);
+            } else if items.get(ix + 1).and_then(|i| i.parent.as_ref()) == Some(&item.key) {
+                self.panel_go(ix + 1, cx);
+            }
+        } else if item.opens && is_open {
+            self.toggle_opened(&item.key.clone(), cx);
+        } else if let Some(parent) = &item.parent
+            && let Some(up) = items.iter().position(|i| &i.key == parent)
+        {
+            self.panel_go(up, cx);
+        }
+    }
+
+    fn panel_toggle(&mut self, cx: &mut Context<Self>) {
+        let item = self
+            .panel_index()
+            .and_then(|ix| self.panel_items.borrow().get(ix).cloned());
+        match item {
+            Some(item) if item.opens => self.toggle_opened(&item.key, cx),
+            Some(_) => {}
+            None => self.panel_step(0, cx),
+        }
+    }
+
+    /// Scrolls the panel by `pages` screens.
+    fn panel_page(&mut self, pages: f32, cx: &mut Context<Self>) {
+        let page = (self.agent_scroll.bounds().size.height - upx(LINE)).max(upx(LINE));
+        let max = self.agent_scroll.max_offset().y;
+        let mut offset = self.agent_scroll.offset();
+        offset.y = (offset.y - page * pages).clamp(-max, px(0.));
+        self.agent_scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    /// The background of a panel stop: lit when the cursor is on it.
+    fn cursor_frame(&self, key: &str, cx: &App) -> Option<Hsla> {
+        (self.panel_cursor.as_deref() == Some(key)).then(|| cursor_bg(cx, self.panel_focused.get()))
+    }
+
+    /// Opens or closes a panel section, skill or memory note, and puts
+    /// the panel's cursor on it.
+    fn toggle_opened(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.panel_open.remove(key) {
+            self.panel_open.insert(key.to_string());
+            self.panel_reveal.set(2);
+        }
+        self.panel_cursor = Some(key.to_string());
+        cx.notify();
+    }
+
+    /// A section heading that opens and closes the section, with an
+    /// optional button at the right.
+    fn section_head(
+        &self,
+        key: String,
+        title: String,
+        button: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.panel_open.contains(&key);
+        let muted = cx.theme().muted_foreground;
+        let lit = self.cursor_frame(&key, cx);
+        div().w_full().min_w_0().mt_2().child(
+            h_flex()
+                .px_1()
+                .rounded_md()
+                .when_some(lit, |d, bg| d.bg(bg))
+                .py_1()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("head-{key}")))
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .cursor_pointer()
+                        .child(chevron(open, muted))
+                        .child(section_title(&title))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.panel_focus, cx);
+                            this.toggle_opened(&key, cx)
+                        })),
+                )
+                .children(button),
+        )
+    }
+
+    /// A skill or memory note: its name, and when opened, its Markdown.
+    fn note_row(
+        &self,
+        key: String,
+        number: Option<usize>,
+        name: &str,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.panel_open.contains(&key);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let preview = open.then(|| {
+            let body = agent_info::body(text).trim();
+            let body = if body.is_empty() { "(empty)" } else { body };
+            div()
+                .ml_5()
+                .mt_1()
+                .mb_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .text_sm()
+                .child(
+                    TextView::markdown(SharedString::from(format!("md-{key}")), body.to_string())
+                        .selectable(true),
+                )
+        });
+        let lit = self.cursor_frame(&key, cx);
+        div().w_full().min_w_0().child(
+            reveal_menu(format!("row-{key}").into(), path.to_path_buf())
+                .w_full()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("rowhead-{key}")))
+                        .px_1()
+                        .rounded_md()
+                        .when_some(lit, |d, bg| d.bg(bg))
+                        .py_1()
+                        .gap_1()
+                        .cursor_pointer()
+                        .child(chevron(open, muted))
+                        .when_some(number, |d, n| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .min_w(upx(36.))
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(n.to_string()),
+                            )
+                        })
+                        .child(div().text_sm().truncate().child(name.to_string()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.panel_focus, cx);
+                            this.toggle_opened(&key, cx)
+                        })),
+                )
+                .children(preview),
+        )
+    }
+
+    /// Skills, folded until opened: numbered, under the folder each came
+    /// from, with a button to open the folder.
+    fn skills_section(
+        &self,
+        body: &mut PanelBody,
+        key: &str,
+        dirs: &[SkillDir],
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{key}/skills");
+        let total = agent_info::skill_count(dirs);
+        let head = self.section_head(key.clone(), format!("Skills · {total}"), None, cx);
+        body.add_item(key.clone(), None, true, head);
+        if !self.panel_open.contains(&key) {
+            return;
+        }
+        let theme = cx.theme();
+        let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
+        if total == 0 {
+            let names: Vec<String> = dirs.iter().map(|d| d.path.display().to_string()).collect();
+            body.add(
+                div()
+                    .pl_6()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(format!("No skills in {}.", names.join(" or "))),
+            );
+            return;
+        }
+        let mut number = 0;
+        for (d, dir) in dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.skills.is_empty())
+        {
+            let mut label = format!("{} · {}", dir.path.display(), dir.skills.len());
+            if dir.shared {
+                label.push_str(" · shared by agents");
+            }
+            body.add(
+                h_flex()
+                    .pl_6()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(mono.clone())
+                            .child(label),
+                    )
+                    .child(reveal_button(
+                        format!("reveal-skills-{d}").into(),
+                        dir.path.clone(),
+                        true,
+                    )),
+            );
+            for skill in dir.skills.iter().take(MAX_LISTED) {
+                number += 1;
+                let item = format!("{key}/{}", skill.path.display());
+                let row = self.note_row(
+                    item.clone(),
+                    Some(number),
+                    &skill.name,
+                    &skill.path,
+                    &skill.text,
+                    cx,
+                );
+                body.add_item(item, Some(key.clone()), true, row.pl_5());
+            }
+            if dir.skills.len() > MAX_LISTED {
+                number += dir.skills.len() - MAX_LISTED;
+                body.add(
+                    div()
+                        .pl_6()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("and {} more", dir.skills.len() - MAX_LISTED)),
+                );
+            }
+        }
+    }
+
+    /// Memory notes, folded until opened. Each note opens on its own to
+    /// show its Markdown.
+    fn memory_section(
+        &self,
+        body: &mut PanelBody,
+        key: &str,
+        memory: &Memory,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{key}/memory");
+        let button = reveal_button(
+            "reveal-memory".into(),
+            memory.path.clone(),
+            memory.path.is_dir(),
+        );
+        let head = self.section_head(
+            key.clone(),
+            format!("Memory · {}", plural(memory.files.len(), "note")),
+            Some(button.into_any_element()),
+            cx,
+        );
+        body.add_item(key.clone(), None, true, head);
+        if !self.panel_open.contains(&key) {
+            return;
+        }
+        for file in memory.files.iter().take(MAX_LISTED) {
+            let item = format!("{key}/{}", file.path.display());
+            let row = self.note_row(item.clone(), None, &file.name, &file.path, &file.text, cx);
+            body.add_item(item, Some(key.clone()), true, row.pl_5());
+        }
+        if memory.files.len() > MAX_LISTED {
+            let muted = cx.theme().muted_foreground;
+            body.add(
+                div()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("and {} more", memory.files.len() - MAX_LISTED)),
+            );
+        }
+    }
+
+    fn render_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, link) = (theme.border, theme.muted_foreground, theme.link);
         let empty = |text: String| {
@@ -1633,6 +2012,8 @@ impl MainView {
             view: cx.entity().downgrade(),
             selection: self.selection.clone(),
             unfolded: Rc::new(self.unfolded.clone()),
+            cursor: self.entry_cursor,
+            focused: self.transcript_focus.is_focused(window),
         };
         v_flex()
             .flex_1()
@@ -1741,12 +2122,11 @@ impl MainView {
                     .on_action(
                         cx.listener(|this, _: &PageDown, _, cx| this.scroll_transcript(1., 0., cx)),
                     )
-                    .on_action(
-                        cx.listener(|this, _: &LineUp, _, cx| this.scroll_transcript(0., -1., cx)),
-                    )
-                    .on_action(
-                        cx.listener(|this, _: &LineDown, _, cx| this.scroll_transcript(0., 1., cx)),
-                    )
+                    .on_action(cx.listener(|this, _: &LineUp, _, cx| this.step_entry(false, cx)))
+                    .on_action(cx.listener(|this, _: &LineDown, _, cx| this.step_entry(true, cx)))
+                    .on_action(cx.listener(|this, _: &Toggle, _, cx| this.fold_entry(None, cx)))
+                    .on_action(cx.listener(|this, _: &Right, _, cx| this.fold_entry(Some(true), cx)))
+                    .on_action(cx.listener(|this, _: &Left, _, cx| this.fold_entry(Some(false), cx)))
                     .on_action(cx.listener(|this, _: &Top, _, cx| {
                         this.transcript_list.scroll_to(ListOffset::default());
                         cx.notify();
@@ -1817,6 +2197,10 @@ struct EntryParts {
     view: WeakEntity<MainView>,
     selection: TextSelectionHandle,
     unfolded: Rc<HashSet<usize>>,
+    /// The part the keys are on, by its place on screen.
+    cursor: Option<usize>,
+    /// Whether the transcript has the keys.
+    focused: bool,
 }
 
 /// One part of the transcript: a label line (who, what, when) and its body:
@@ -1970,9 +2354,21 @@ fn render_entry(
                 .child(label),
         )
         .child(div().pl_1().text_color(muted).child(time));
+    let here = parts.cursor == Some(on_screen);
+    let view = parts.view.clone();
     v_flex()
+        .id(("entry", ix))
         .py_2()
+        .px_2()
         .gap_1()
+        .rounded_md()
+        .when(here, |d| d.bg(cursor_bg(cx, parts.focused)))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.entry_cursor = Some(on_screen);
+                cx.notify();
+            });
+        })
         .child(head)
         .when_some(body, |d, body| {
             d.child(
@@ -2006,15 +2402,100 @@ fn describe_usage(usage: &Usage) -> String {
     parts.join(" · ")
 }
 
-/// A section's heading in the agent and project panels.
-fn heading(text: String, muted: Hsla) -> Div {
+/// What the agent and project panels list, and which of those are stops
+/// for the keys.
+#[derive(Default)]
+struct PanelBody {
+    children: Vec<AnyElement>,
+    items: Vec<PanelItem>,
+}
+
+/// A stop for the keys in a panel.
+#[derive(Clone)]
+struct PanelItem {
+    key: String,
+    /// The section the stop is in.
+    parent: Option<String>,
+    /// Whether it opens and closes.
+    opens: bool,
+    /// Its place among the panel's children, to scroll to it.
+    child: usize,
+}
+
+impl PanelBody {
+    fn add(&mut self, element: impl IntoElement) {
+        self.children.push(
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .child(element)
+                .into_any_element(),
+        );
+    }
+
+    fn add_item(
+        &mut self,
+        key: String,
+        parent: Option<String>,
+        opens: bool,
+        element: impl IntoElement,
+    ) {
+        self.items.push(PanelItem {
+            key,
+            parent,
+            opens,
+            child: self.children.len(),
+        });
+        self.add(element);
+    }
+}
+
+/// The background of the row or part the keys are on: strong while its
+/// list has the keys, faint when it does not.
+/// It is the theme's text-selection color, which stays a clear tint in
+/// light and dark themes alike.
+fn cursor_bg(cx: &App, focused: bool) -> Hsla {
+    Hsla {
+        a: if focused { 0.35 } else { 0.15 },
+        ..cx.theme().selection
+    }
+}
+
+/// ▸ or ▾, for something that opens.
+fn chevron(open: bool, color: Hsla) -> Icon {
+    Icon::new(if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+    .small()
+    .text_color(color)
+}
+
+/// A section's title in the agent and project panels.
+fn section_title(text: &str) -> Div {
     div()
-        .pt_4()
-        .pb_1()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(muted)
         .child(text.to_uppercase())
+}
+
+/// A button that shows a file in the file manager, or opens a folder.
+fn reveal_button(id: SharedString, path: PathBuf, open: bool) -> Button {
+    Button::new(id)
+        .icon(IconName::FolderOpen)
+        .label(REVEAL)
+        .ghost()
+        .xsmall()
+        .tooltip(path.display().to_string())
+        .on_click(move |_, _, cx| {
+            if open {
+                cx.open_with_system(&path)
+            } else {
+                cx.reveal_path(&path)
+            }
+        })
 }
 
 /// An element whose right-click menu shows `path` in the file manager.
@@ -2023,48 +2504,6 @@ fn reveal_menu(id: SharedString, path: PathBuf) -> ContextMenu<Stateful<Div>> {
         let path = path.clone();
         menu.item(PopupMenuItem::new(REVEAL).on_click(move |_, _, cx| cx.reveal_path(&path)))
     })
-}
-
-/// Skills, each a name and a two-line description. Few enough to draw
-/// each, but a cap keeps it so.
-fn skill_rows(skills: &[Skill], id: &str, muted: Hsla) -> Vec<AnyElement> {
-    let mut rows: Vec<AnyElement> = skills
-        .iter()
-        .take(MAX_LISTED)
-        .enumerate()
-        .map(|(i, skill)| {
-            reveal_menu(format!("{id}-{i}").into(), skill.path.clone())
-                .w_full()
-                .min_w_0()
-                .py_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(skill.name.clone()),
-                )
-                .when(!skill.description.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .line_clamp(2)
-                            .child(skill.description.clone()),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
-    if skills.len() > MAX_LISTED {
-        rows.push(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(format!("and {} more", skills.len() - MAX_LISTED))
-                .into_any_element(),
-        );
-    }
-    rows
 }
 
 /// A vertical scroll bar over its parent, which must be `relative`. Always
@@ -2106,6 +2545,7 @@ impl Render for MainView {
         if std::mem::take(&mut self.focus_tree) {
             window.focus(&self.tree_focus, cx);
         }
+        self.panel_focused.set(self.panel_focus.is_focused(window));
         let theme = cx.theme();
         let (background, foreground, muted) =
             (theme.background, theme.foreground, theme.muted_foreground);
@@ -2121,7 +2561,7 @@ impl Render for MainView {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_tree(window, cx))
-                    .child(self.render_pane(cx)),
+                    .child(self.render_pane(window, cx)),
             )
             .child(
                 StatusBar::new(self.updater.clone())

@@ -29,11 +29,10 @@ pub struct Info {
     /// Where the agent keeps what this panel cannot read, such as rules
     /// stored in its settings.
     pub elsewhere: Option<&'static str>,
-    pub skills: Vec<Skill>,
-    /// User-wide memory: places that hold notes, most notes first.
-    pub memory: Vec<Place>,
-    /// Where the agent keeps memory when it is not user-wide.
-    pub memory_elsewhere: Option<&'static str>,
+    /// The skill folders the agent loads, in the order it looks.
+    pub skills: Vec<SkillDir>,
+    /// User-wide memory, when the agent keeps any.
+    pub memory: Option<Memory>,
     /// The agent's command-line program, when it is installed.
     pub program: Option<PathBuf>,
     /// The installed version, from `--version`.
@@ -53,20 +52,38 @@ pub struct Skill {
     pub description: String,
     /// The skill's `SKILL.md`.
     pub path: PathBuf,
+    /// The whole `SKILL.md`, cut at a length that is plenty to read.
+    pub text: String,
 }
 
-/// A place that holds memory notes.
+/// A folder an agent loads skills from, and the skills in it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Place {
-    pub label: String,
+pub struct SkillDir {
     pub path: PathBuf,
-    pub notes: usize,
+    /// `.agents/skills`, which several agents load.
+    pub shared: bool,
+    pub skills: Vec<Skill>,
 }
 
-impl Info {
-    pub fn notes(&self) -> usize {
-        self.memory.iter().map(|p| p.notes).sum()
-    }
+/// Memory notes, and the folder or file that holds them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memory {
+    pub path: PathBuf,
+    pub files: Vec<MemoryFile>,
+}
+
+/// A memory note, with its whole text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryFile {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    pub text: String,
+}
+
+/// How many skills the folders hold together.
+pub fn skill_count(dirs: &[SkillDir]) -> usize {
+    dirs.iter().map(|d| d.skills.len()).sum()
 }
 
 /// Reads an agent's setup: files, and the version its program reports.
@@ -91,9 +108,8 @@ pub fn read_files(agent: AgentKind, home: &Path) -> Info {
         AgentKind::Claude => {
             let claude = home.join(".claude");
             info.instructions = with_imports(&claude.join("CLAUDE.md"), home);
-            info.skills = skills(&[claude.join("skills")]);
-            info.memory_elsewhere =
-                Some("Claude Code keeps memory per project: pick a folder to see it.");
+            // Claude Code keeps memory per project.
+            info.skills = skill_dirs(vec![claude.join("skills")]);
         }
         AgentKind::Codex => {
             let codex = home.join(".codex");
@@ -104,51 +120,41 @@ pub fn read_files(agent: AgentKind, home: &Path) -> Info {
                 codex.join("AGENTS.md")
             };
             info.instructions = vec![note(&path)];
-            info.skills = skills(&[codex.join("skills"), home.join(".agents").join("skills")]);
+            info.skills = skill_dirs(vec![codex.join("skills"), shared_skills(home)]);
             let memories = codex.join("memories");
-            let notes = count_files(&memories, "md", 2);
-            if notes > 0 {
-                info.memory.push(Place {
-                    label: "Memories".into(),
-                    path: memories,
-                    notes,
-                });
-            }
+            info.memory = memory(memory_files(&memories, 2), &memories);
         }
         AgentKind::Gemini => {
             let gemini = home.join(".gemini");
             let file = gemini.join("GEMINI.md");
             let note = note(&file);
-            let notes = note.text.as_deref().map(gemini_memories).unwrap_or(0);
-            if notes > 0 {
-                info.memory.push(Place {
-                    label: "Saved in GEMINI.md".into(),
-                    path: file,
-                    notes,
-                });
+            if let Some(text) = note.text.as_deref().and_then(gemini_memories) {
+                let saved = MemoryFile {
+                    name: GEMINI_MEMORIES.into(),
+                    description: "Saved by Gemini CLI's memory tool, in GEMINI.md".into(),
+                    path: file.clone(),
+                    text,
+                };
+                info.memory = memory(vec![saved], &file);
             }
             info.instructions = vec![note];
-            info.skills = skills(&[gemini.join("skills"), home.join(".agents").join("skills")]);
+            info.skills = skill_dirs(vec![gemini.join("skills"), shared_skills(home)]);
         }
         AgentKind::Antigravity => {
             let gemini = home.join(".gemini");
             info.instructions = vec![note(&gemini.join("GEMINI.md"))];
             let antigravity = gemini.join("antigravity");
-            info.skills = skills(&[antigravity.join("skills")]);
+            info.skills = skill_dirs(vec![antigravity.join("skills"), shared_skills(home)]);
             let knowledge = antigravity.join("knowledge");
-            let notes = count_dirs(&knowledge);
-            if notes > 0 {
-                info.memory.push(Place {
-                    label: "Knowledge items".into(),
-                    path: knowledge,
-                    notes,
-                });
-            }
+            info.memory = memory(knowledge_items(&knowledge), &knowledge);
         }
         AgentKind::Cursor => {
             info.elsewhere =
                 Some("Cursor keeps its user rules and memories in its settings, not in files.");
-            info.skills = skills(&[home.join(".cursor").join("skills")]);
+            info.skills = skill_dirs(vec![
+                home.join(".cursor").join("skills"),
+                shared_skills(home),
+            ]);
         }
     }
     info
@@ -157,67 +163,94 @@ pub fn read_files(agent: AgentKind, home: &Path) -> Info {
 /// A project folder's own setup for one agent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Project {
-    pub skills: Vec<Skill>,
-    /// The folders the skills were looked for in.
-    pub skill_dirs: Vec<PathBuf>,
-    pub memory: Vec<MemoryFile>,
-    /// Where the memory files are, for agents that keep memory per project.
-    pub memory_dir: Option<PathBuf>,
-    /// Where the agent keeps memory when it is not per project.
-    pub memory_elsewhere: Option<&'static str>,
-}
-
-/// A memory note: one fact, with a name and a line on what it is.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemoryFile {
-    pub name: String,
-    pub description: String,
-    pub path: PathBuf,
+    /// The project's skill folders the agent loads.
+    pub skills: Vec<SkillDir>,
+    /// The project's memory, for agents that keep memory per project.
+    pub memory: Option<Memory>,
 }
 
 /// Reads a project's skills, and its memory files from `memory_dir` (for
 /// Claude Code, the project's folder in `~/.claude/projects`, from
 /// [`claude_memory_dir`]).
 pub fn read_project(agent: AgentKind, folder: &Path, memory_dir: Option<&Path>) -> Project {
-    let dirs: Vec<PathBuf> = match agent {
-        AgentKind::Claude => vec![folder.join(".claude").join("skills")],
-        AgentKind::Codex => vec![
-            folder.join(".agents").join("skills"),
-            folder.join(".codex").join("skills"),
-        ],
-        AgentKind::Gemini => vec![
-            folder.join(".gemini").join("skills"),
-            folder.join(".agents").join("skills"),
-        ],
-        AgentKind::Cursor => vec![folder.join(".cursor").join("skills")],
-        AgentKind::Antigravity => vec![folder.join(".agent").join("skills")],
+    let own = match agent {
+        AgentKind::Claude => ".claude",
+        AgentKind::Codex => ".codex",
+        AgentKind::Gemini => ".gemini",
+        AgentKind::Cursor => ".cursor",
+        AgentKind::Antigravity => ".agent",
     };
-    let mut project = Project {
-        skills: skills(&dirs),
-        skill_dirs: dirs,
-        ..Project::default()
-    };
-    match (agent, memory_dir) {
-        (AgentKind::Claude, Some(dir)) => {
-            project.memory = memory_files(dir);
-            project.memory_dir = Some(dir.to_path_buf());
-        }
-        (AgentKind::Claude, None) => {}
-        (AgentKind::Codex, _) => {
-            project.memory_elsewhere = Some("Codex keeps its memories for all projects together.")
-        }
-        (AgentKind::Gemini, _) => {
-            project.memory_elsewhere = Some("Gemini CLI saves memories in ~/.gemini/GEMINI.md.")
-        }
-        (AgentKind::Antigravity, _) => {
-            project.memory_elsewhere =
-                Some("Antigravity keeps its knowledge items for all projects together.")
-        }
-        (AgentKind::Cursor, _) => {
-            project.memory_elsewhere = Some("Cursor keeps its memories in its settings.")
-        }
+    let mut dirs = vec![folder.join(own).join("skills")];
+    if agent != AgentKind::Claude {
+        dirs.push(shared_skills(folder));
     }
-    project
+    Project {
+        skills: skill_dirs(dirs),
+        memory: match (agent, memory_dir) {
+            (AgentKind::Claude, Some(dir)) => memory(memory_files(dir, 0), dir),
+            _ => None,
+        },
+    }
+}
+
+/// `.agents/skills` below `dir`: the skills folder several agents share.
+fn shared_skills(dir: &Path) -> PathBuf {
+    dir.join(".agents").join("skills")
+}
+
+fn skill_dirs(paths: Vec<PathBuf>) -> Vec<SkillDir> {
+    paths
+        .into_iter()
+        .map(|path| SkillDir {
+            shared: path.parent().and_then(Path::file_name) == Some(".agents".as_ref()),
+            skills: skills(&path),
+            path,
+        })
+        .collect()
+}
+
+/// Memory when there are notes, else none.
+fn memory(files: Vec<MemoryFile>, path: &Path) -> Option<Memory> {
+    (!files.is_empty()).then(|| Memory {
+        path: path.to_path_buf(),
+        files,
+    })
+}
+
+/// Antigravity's knowledge items: a folder each, with a `metadata.json`
+/// (title and summary) and the notes in `artifacts`.
+fn knowledge_items(dir: &Path) -> Vec<MemoryFile> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<MemoryFile> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| {
+            let path = e.path();
+            let meta: serde_json::Value = std::fs::read_to_string(path.join("metadata.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let notes = memory_files(&path.join("artifacts"), 2);
+            let text = notes
+                .iter()
+                .map(|n| n.text.trim())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            MemoryFile {
+                name: meta["title"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()),
+                description: meta["summary"].as_str().unwrap_or_default().to_string(),
+                path,
+                text,
+            }
+        })
+        .collect();
+    items.sort_by_key(|f| f.name.to_lowercase());
+    items
 }
 
 /// The memory folder of the Claude Code project a transcript belongs to:
@@ -234,36 +267,46 @@ pub fn claude_memory_dir(transcript: &Path) -> Option<PathBuf> {
         .map(|dir| dir.join("memory"))
 }
 
-/// The notes in a memory folder, without its index (`MEMORY.md`), by name.
-fn memory_files(dir: &Path) -> Vec<MemoryFile> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<MemoryFile> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|path| {
-            path.extension().is_some_and(|x| x == "md")
-                && !path
-                    .file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("MEMORY.md"))
-        })
-        .map(|path| {
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let (name, description) = front_matter(&text);
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            MemoryFile {
-                name: name.unwrap_or(stem),
-                description: description.unwrap_or_default(),
-                path,
-            }
-        })
-        .collect();
+/// The notes in a memory folder and `depth` folders below it, without
+/// Claude Code's index (`MEMORY.md`), by name.
+fn memory_files(dir: &Path, depth: usize) -> Vec<MemoryFile> {
+    let mut files = Vec::new();
+    collect_memory(dir, depth, &mut files);
     files.sort_by_key(|f| f.name.to_lowercase());
     files
+}
+
+fn collect_memory(dir: &Path, depth: usize, files: &mut Vec<MemoryFile>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.is_dir() {
+            if depth > 0 {
+                collect_memory(&path, depth - 1, files);
+            }
+            continue;
+        }
+        let is_note = path.extension().is_some_and(|x| x == "md")
+            && !path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("MEMORY.md"));
+        if !is_note {
+            continue;
+        }
+        let text = note(&path).text.unwrap_or_default();
+        let (name, description) = front_matter(&text);
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        files.push(MemoryFile {
+            name: name.unwrap_or(stem),
+            description: description.unwrap_or_default(),
+            path,
+            text,
+        });
+    }
 }
 
 /// The newest version of an agent, from the npm registry (Codex writes it
@@ -459,13 +502,11 @@ fn with_imports(path: &Path, home: &Path) -> Vec<Note> {
     notes
 }
 
-/// The skills in these folders: each `SKILL.md`, named by its front matter
-/// or else by its folder.
-fn skills(roots: &[PathBuf]) -> Vec<Skill> {
+/// The skills in a folder: each `SKILL.md`, named by its front matter or
+/// else by its folder.
+fn skills(root: &Path) -> Vec<Skill> {
     let mut found = Vec::new();
-    for root in roots {
-        find_skills(root, SKILL_DEPTH, &mut found);
-    }
+    find_skills(root, SKILL_DEPTH, &mut found);
     found.sort_by_key(|s: &Skill| s.name.to_lowercase());
     // The same skill can be there twice, such as two synced copies, which
     // may differ by a version.
@@ -475,7 +516,7 @@ fn skills(roots: &[PathBuf]) -> Vec<Skill> {
 
 fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
     let file = dir.join("SKILL.md");
-    if let Ok(text) = std::fs::read_to_string(&file) {
+    if let Some(text) = note(&file).text {
         let (name, description) = front_matter(&text);
         let folder = dir
             .file_name()
@@ -485,6 +526,7 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
             name: name.unwrap_or(folder),
             description: description.unwrap_or_default(),
             path: file,
+            text,
         });
         return;
     }
@@ -504,6 +546,22 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
     for dir in dirs {
         find_skills(&dir, depth - 1, found);
     }
+}
+
+/// A Markdown file without its front matter: what a preview shows.
+pub fn body(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim) != Some("---") {
+        return text;
+    }
+    let mut at = text.find('\n').map_or(text.len(), |n| n + 1);
+    for line in lines {
+        at += line.len();
+        if line.trim() == "---" {
+            return text[at..].trim_start_matches(['\r', '\n']);
+        }
+    }
+    text
 }
 
 /// `name` and `description` from a `SKILL.md`'s front matter. A value on
@@ -547,52 +605,22 @@ pub fn front_matter(text: &str) -> (Option<String>, Option<String>) {
     (name.filter(|n| !n.is_empty()), description)
 }
 
+const GEMINI_MEMORIES: &str = "Gemini Added Memories";
+
 /// The facts Gemini CLI saved with its memory tool: the list under
-/// `## Gemini Added Memories`.
-fn gemini_memories(text: &str) -> usize {
+/// `## Gemini Added Memories`, or `None` when it saved none.
+fn gemini_memories(text: &str) -> Option<String> {
     let mut inside = false;
-    let mut count = 0;
+    let mut facts = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
-            inside = line.trim_start_matches('#').trim() == "Gemini Added Memories";
+            inside = line.trim_start_matches('#').trim() == GEMINI_MEMORIES;
         } else if inside && line.starts_with("- ") {
-            count += 1;
+            facts.push(line);
         }
     }
-    count
-}
-
-fn count_files(dir: &Path, extension: &str, depth: usize) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| {
-            let path = e.path();
-            if path.is_dir() {
-                if depth > 0 {
-                    count_files(&path, extension, depth - 1)
-                } else {
-                    0
-                }
-            } else {
-                usize::from(path.extension().is_some_and(|x| x == extension))
-            }
-        })
-        .sum()
-}
-
-fn count_dirs(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .count()
-        })
-        .unwrap_or(0)
+    (!facts.is_empty()).then(|| facts.join("\n"))
 }
 
 /// A program on the PATH. On Windows npm installs `.cmd` files, so those
@@ -729,7 +757,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_setup_follows_imports_and_counts_memory_notes() {
+    fn previews_leave_out_the_front_matter() {
+        assert_eq!(body("---\nname: x\n---\n\n# Title\nText"), "# Title\nText");
+        assert_eq!(body("---\r\nname: x\r\n---\r\nText"), "Text");
+        assert_eq!(body("# No front matter"), "# No front matter");
+        assert_eq!(body("---\nnever closed"), "---\nnever closed");
+    }
+
+    #[test]
+    fn claude_setup_follows_imports_and_lists_skills() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let shared = home.join("shared").join("CLAUDE.md");
@@ -762,11 +798,56 @@ mod tests {
         );
         assert_eq!(info.instructions[1].text.as_deref(), Some("Shared rules"));
         assert_eq!(info.instructions[2].text, None);
-        let names: Vec<_> = info.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(info.skills.len(), 1);
+        let names: Vec<_> = info.skills[0]
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(names, ["deep", "graphify"]);
         // Claude Code's memory is per project, not in the agent's panel.
-        assert!(info.memory.is_empty());
-        assert!(info.memory_elsewhere.is_some());
+        assert_eq!(info.memory, None);
+    }
+
+    #[test]
+    fn codex_lists_its_own_and_the_shared_skills_and_its_memories() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        write(&home.join(".codex/skills/imagegen/SKILL.md"), "x");
+        write(&home.join(".agents/skills/archify/SKILL.md"), "x");
+        write(
+            &home.join(".codex/memories/2026/shell.md"),
+            "Uses PowerShell.",
+        );
+        let info = read_files(AgentKind::Codex, home);
+        let dirs: Vec<_> = info
+            .skills
+            .iter()
+            .map(|d| (d.shared, d.skills[0].name.as_str()))
+            .collect();
+        assert_eq!(dirs, [(false, "imagegen"), (true, "archify")]);
+        assert_eq!(skill_count(&info.skills), 2);
+        let memory = info.memory.unwrap();
+        assert_eq!(memory.path, home.join(".codex").join("memories"));
+        assert_eq!(memory.files[0].name, "shell");
+        assert_eq!(memory.files[0].text, "Uses PowerShell.");
+    }
+
+    #[test]
+    fn antigravity_knowledge_items_take_their_title_and_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let item = home.join(".gemini/antigravity/knowledge/k1");
+        write(
+            &item.join("metadata.json"),
+            r#"{"title":"Build steps","summary":"How it builds"}"#,
+        );
+        write(&item.join("artifacts/overview.md"), "Run cargo build.");
+        let info = read_files(AgentKind::Antigravity, home);
+        let files = info.memory.unwrap().files;
+        assert_eq!(files[0].name, "Build steps");
+        assert_eq!(files[0].description, "How it builds");
+        assert_eq!(files[0].text, "Run cargo build.");
     }
 
     #[test]
@@ -793,24 +874,37 @@ mod tests {
         write(&memory.join("plain.md"), "no front matter");
 
         let project = read_project(AgentKind::Claude, &folder, Some(&memory));
-        let skills: Vec<_> = project.skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(skills, ["release"]);
-        let notes: Vec<_> = project
-            .memory
+        assert_eq!(project.skills.len(), 1);
+        assert_eq!(project.skills[0].skills[0].name, "release");
+        let memory = project.memory.unwrap();
+        assert_eq!(memory.path, memory_dir_of(&projects));
+        let notes: Vec<_> = memory
+            .files
             .iter()
             .map(|m| (m.name.as_str(), m.description.as_str()))
             .collect();
         assert_eq!(notes, [("likes-tea", "The user likes tea"), ("plain", "")]);
+        assert!(memory.files[0].text.ends_with("Tea."));
 
+        // Codex looks in the shared folder too, and keeps no project memory.
         let codex = read_project(AgentKind::Codex, &folder, None);
-        assert!(codex.memory.is_empty());
-        assert!(codex.memory_elsewhere.is_some());
+        let shared: Vec<_> = codex.skills.iter().map(|d| d.shared).collect();
+        assert_eq!(shared, [false, true]);
+        assert_eq!(codex.memory, None);
+    }
+
+    fn memory_dir_of(projects: &Path) -> PathBuf {
+        projects.join("D--app").join("memory")
     }
 
     #[test]
     fn gemini_memories_are_the_list_under_their_heading() {
         let text = "# Rules\n- not a memory\n## Gemini Added Memories\n- likes tea\n- uses Rust\n## Other\n- no";
-        assert_eq!(gemini_memories(text), 2);
+        assert_eq!(
+            gemini_memories(text).as_deref(),
+            Some("- likes tea\n- uses Rust")
+        );
+        assert_eq!(gemini_memories("# Rules\n- none"), None);
     }
 
     #[test]
