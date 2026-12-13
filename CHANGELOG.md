@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.2 (2026-12-13)
 
 - Each agent shows its own mark in the tree and at the top of its panel.
 - A folder's skills and memory are read again each time you pick it, so a panel that missed them shows them now. A skills folder that is there but cannot be read, such as a link to a folder that is gone, says why.
