@@ -151,7 +151,6 @@ pub fn read_files(agent: AgentKind, home: &Path, app_data: &Path) -> Info {
             // which the walk through its own folder leaves out.
             let system = codex.join("skills").join(".system");
             info.skills.push(skill_dir(system, SkillSource::BuiltIn));
-            info.skills.extend(plugin_dirs(codex_plugins(&codex)));
             let memories = codex.join("memories");
             info.memory = memory(memory_files(&memories, 2), &memories);
         }
@@ -307,64 +306,6 @@ fn claude_plugins(claude: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// The skills folders of the Codex plugins it keeps, by plugin name: the
-/// newest version of each, unless `config.toml` turns it off. A plugin in
-/// two marketplaces counts once.
-fn codex_plugins(codex: &Path) -> Vec<(String, PathBuf)> {
-    let config = std::fs::read_to_string(codex.join("config.toml")).unwrap_or_default();
-    let off = codex_plugins_off(&config);
-    let mut newest: Vec<(String, String, PathBuf)> = Vec::new();
-    for market in sub_dirs(&codex.join("plugins").join("cache")) {
-        let market_name = file_name(&market);
-        for plugin in sub_dirs(&market) {
-            let name = file_name(&plugin);
-            if off.contains(&format!("{name}@{market_name}")) {
-                continue;
-            }
-            let Some(version) = sub_dirs(&plugin)
-                .into_iter()
-                .filter(|v| v.join("skills").is_dir())
-                .reduce(newer_dir)
-            else {
-                continue;
-            };
-            let number = file_name(&version);
-            match newest.iter_mut().find(|(n, _, _)| *n == name) {
-                Some(seen) if is_newer(&number, &seen.1) => {
-                    *seen = (name, number, version.join("skills"))
-                }
-                Some(_) => {}
-                None => newest.push((name, number, version.join("skills"))),
-            }
-        }
-    }
-    let mut found: Vec<_> = newest.into_iter().map(|(n, _, p)| (n, p)).collect();
-    found.sort_by_key(|(name, _)| name.to_lowercase());
-    found
-}
-
-/// The plugins `config.toml` turns off, as `name@marketplace`: each
-/// `[plugins."name@marketplace"]` table with `enabled = false`.
-fn codex_plugins_off(config: &str) -> Vec<String> {
-    let mut off = Vec::new();
-    let mut table: Option<String> = None;
-    for line in config.lines().map(str::trim) {
-        if line.starts_with('[') {
-            table = line
-                .strip_prefix("[plugins.")
-                .and_then(|rest| rest.strip_suffix(']'))
-                .map(|id| id.trim().trim_matches('"').to_string());
-        } else if let Some(id) = &table
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "enabled"
-            && value.split('#').next().unwrap_or("").trim() == "false"
-        {
-            off.push(id.clone());
-        }
-    }
-    off
-}
-
 /// The Claude app's own skills, which its sessions load as the
 /// `anthropic-skills` plugin. It keeps a copy for each account it was
 /// signed in to; the one it wrote last is the one in use.
@@ -399,21 +340,6 @@ fn sub_dirs(dir: &Path) -> Vec<PathBuf> {
         .collect();
     dirs.sort();
     dirs
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// Of two folders named after versions, the one with the newer version.
-fn newer_dir(a: PathBuf, b: PathBuf) -> PathBuf {
-    if is_newer(&file_name(&b), &file_name(&a)) {
-        b
-    } else {
-        a
-    }
 }
 
 /// Why a folder that is there cannot be listed; none when it can be, or
@@ -997,12 +923,27 @@ mod elsewhere {
         .as_ref()
     }
 
+    fn file_name(path: &Path) -> String {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Of two folders named after versions, the one with the newer version.
+    fn newer_dir(a: PathBuf, b: PathBuf) -> PathBuf {
+        if super::is_newer(&file_name(&b), &file_name(&a)) {
+            b
+        } else {
+            a
+        }
+    }
+
     /// The newest copy of Claude Code that the Claude app keeps for its
     /// own sessions.
     fn claude_app_copy(app_data: &Path) -> Option<PathBuf> {
         super::sub_dirs(&app_data.join("Claude").join("claude-code"))
             .into_iter()
-            .reduce(super::newer_dir)
+            .reduce(newer_dir)
             .and_then(|version| {
                 super::sub_dirs(&version)
                     .into_iter()
@@ -1168,37 +1109,17 @@ mod tests {
     }
 
     #[test]
-    fn codex_lists_its_system_skills_and_the_newest_of_each_plugin() {
+    fn codex_lists_its_system_skills_but_not_its_plugins() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let codex = home.join(".codex");
         write(&codex.join("skills/.system/imagegen/SKILL.md"), "x");
-        let cache = codex.join("plugins/cache");
         write(
-            &cache.join("bundled/pdf/1.0.9/skills/old-pdf/SKILL.md"),
+            &codex.join("plugins/cache/bundled/pdf/1.0.0/skills/pdf/SKILL.md"),
             "x",
-        );
-        write(&cache.join("bundled/pdf/1.0.10/skills/pdf/SKILL.md"), "x");
-        // The same plugin from another marketplace, older: counted once.
-        write(&cache.join("remote/pdf/0.5.0/skills/older/SKILL.md"), "x");
-        write(
-            &cache.join("remote/pages/0.1.47/skills/write-page/SKILL.md"),
-            "x",
-        );
-        write(&cache.join("remote/off/1.0.0/skills/hidden/SKILL.md"), "x");
-        write(
-            &codex.join("config.toml"),
-            "[plugins.\"pdf@bundled\"]\nenabled = true\n\n[plugins.\"off@remote\"]\nenabled = false # not now\n",
         );
         let info = read_files(AgentKind::Codex, home, home);
-        assert_eq!(
-            listed(&info),
-            [
-                (SkillSource::BuiltIn, vec!["imagegen"]),
-                (SkillSource::Plugin("pages".into()), vec!["write-page"]),
-                (SkillSource::Plugin("pdf".into()), vec!["pdf"]),
-            ]
-        );
+        assert_eq!(listed(&info), [(SkillSource::BuiltIn, vec!["imagegen"])]);
     }
 
     #[test]
