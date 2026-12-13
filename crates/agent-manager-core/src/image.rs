@@ -60,6 +60,15 @@ pub fn decode(media_type: &str, base64: &str) -> Result<Picture, Unshown> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64.trim())
         .map_err(|_| Unshown::Broken)?;
+    from_bytes(format, bytes)
+}
+
+/// A picture from a file's bytes, such as one an agent saved next to its
+/// transcript.
+pub fn from_bytes(format: Format, bytes: Vec<u8>) -> Result<Picture, Unshown> {
+    if bytes.len() > MAX_BASE64 / 4 * 3 {
+        return Err(Unshown::TooLarge);
+    }
     let (width, height) = size(format, &bytes).ok_or(Unshown::Broken)?;
     Ok(Picture {
         format,

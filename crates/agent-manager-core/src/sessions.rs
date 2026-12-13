@@ -1,6 +1,6 @@
 //! What every coding agent's sessions look like to the app: a list of
-//! sessions, and the transcript of one. Each agent (Claude Code, Codex) turns
-//! its own files into these types.
+//! sessions, and the transcript of one. Each agent (Claude Code, Codex,
+//! Cursor, Gemini CLI, Antigravity) turns its own files into these types.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -14,6 +14,9 @@ use crate::image::{Picture, Unshown};
 pub enum AgentKind {
     Claude,
     Codex,
+    Cursor,
+    Gemini,
+    Antigravity,
 }
 
 impl AgentKind {
@@ -21,6 +24,9 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
+            AgentKind::Cursor => "Cursor",
+            AgentKind::Gemini => "Gemini CLI",
+            AgentKind::Antigravity => "Antigravity",
         }
     }
 
@@ -30,6 +36,9 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "Claude",
             AgentKind::Codex => "Codex",
+            AgentKind::Cursor => "Cursor",
+            AgentKind::Gemini => "Gemini",
+            AgentKind::Antigravity => "Antigravity",
         }
     }
 }
@@ -145,6 +154,15 @@ pub fn agents() -> Vec<Box<dyn Agent>> {
     if let Some(codex) = crate::codex::Codex::from_env() {
         found.push(Box::new(codex));
     }
+    if let Some(cursor) = crate::cursor::Cursor::from_env() {
+        found.push(Box::new(cursor));
+    }
+    if let Some(gemini) = crate::gemini::Gemini::from_env() {
+        found.push(Box::new(gemini));
+    }
+    if let Some(antigravity) = crate::antigravity::Antigravity::from_env() {
+        found.push(Box::new(antigravity));
+    }
     found
 }
 
@@ -171,6 +189,9 @@ pub fn load(session: &SessionInfo) -> Result<Vec<Entry>> {
             session.child_kind() == Some(ChildKind::Subagent),
         ),
         AgentKind::Codex => crate::codex::load_file(&session.path),
+        AgentKind::Cursor => crate::cursor::load_file(&session.path),
+        AgentKind::Gemini => crate::gemini::load_file(&session.path),
+        AgentKind::Antigravity => crate::antigravity::load_path(&session.path),
     }
 }
 
@@ -201,6 +222,53 @@ pub fn age(then: SystemTime, now: SystemTime) -> String {
         3600..86400 => format!("{} h ago", secs / 3600),
         _ => format!("{} d ago", secs / 86400),
     }
+}
+
+/// A folder as the tree shows it: without Windows' `\\?\` and with the drive
+/// letter in capitals, so `d:\work` and `D:\work` are one folder.
+pub fn tidy_path(path: &str) -> String {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
+            format!("{}{}", drive.to_ascii_uppercase(), &path[1..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// The path a `file:` URL names: `file:///d%3A/work/x` is `D:\work\x` on
+/// Windows, and `file:///Users/me/x` is `/Users/me/x` elsewhere.
+pub fn path_from_file_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).copied().and_then(hex),
+            bytes.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                decoded.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    // `/d:/work` is a Windows path: drop the slash and turn the rest.
+    let windows = path.as_bytes().get(2) == Some(&b':') && path.starts_with('/');
+    Some(if windows {
+        tidy_path(&path[1..].replace('/', "\\"))
+    } else {
+        path
+    })
 }
 
 /// `text` on one line, cut to `max` characters with an ellipsis.
@@ -254,6 +322,19 @@ mod tests {
         assert!(matches(&session, "LOGIN grit"));
         assert!(matches(&session, "claude"));
         assert!(!matches(&session, "login periscope"));
+    }
+
+    #[test]
+    fn paths_are_tidied_and_read_from_file_urls() {
+        assert_eq!(tidy_path(r"\\?\d:\work"), r"D:\work");
+        assert_eq!(
+            path_from_file_url("file:///d%3A/work/My%20App").as_deref(),
+            Some(r"D:\work\My App")
+        );
+        assert_eq!(
+            path_from_file_url("file:///Users/me/app").as_deref(),
+            Some("/Users/me/app")
+        );
     }
 
     #[test]

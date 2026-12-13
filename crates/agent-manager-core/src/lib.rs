@@ -1,8 +1,11 @@
 //! Agent Manager's logic and storage. No UI code and no GPUI dependency:
 //! everything that can be tested without a window lives here.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod cursor;
+pub mod gemini;
 pub mod image;
 pub mod sessions;
 pub mod settings;

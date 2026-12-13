@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::claude::{MAX_TEXT, MAX_TOOL_INPUT, MAX_TOOL_OUTPUT, tool_input};
 use crate::image;
 use crate::sessions::{
-    Agent, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo, cut, one_line,
+    Agent, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo, cut, one_line, tidy_path,
 };
 
 /// How much of the start of a file a scan reads, looking for the first
@@ -282,19 +282,6 @@ fn context_cwd(text: &str) -> Option<String> {
     let start = text.find("<cwd>")? + "<cwd>".len();
     let end = start + text[start..].find("</cwd>")?;
     Some(text[start..end].trim().to_string())
-}
-
-/// A folder as the tree shows it: without Windows' `\\?\` and with the drive
-/// letter in capitals, so `d:\work` and `D:\work` are one folder.
-fn tidy_path(path: &str) -> String {
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let mut chars = path.chars();
-    match (chars.next(), chars.next()) {
-        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => {
-            format!("{}{}", drive.to_ascii_uppercase(), &path[1..])
-        }
-        _ => path.to_string(),
-    }
 }
 
 /// Whether a user message's text is something Codex added (the folder and
