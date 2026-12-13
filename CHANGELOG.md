@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.1 (2026-12-13)
 
 - Agent Manager has its own icon, four agents linked to a hub, in place of the placeholder.
 
