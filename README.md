@@ -1,11 +1,13 @@
 # Agent Manager
 
-Finds and shows the session transcripts of Claude Code and other coding agents.
+Finds and shows the session transcripts of Claude Code, Codex and other coding agents.
 
 ## What it shows
 
-- Every Claude Code session on this computer (from `~/.claude/projects`, or `CLAUDE_CONFIG_DIR`), in a tree: agent, then the folder the session worked in, then the session. Folders the Claude app made for a single session are grouped under "Scratch folders".
-- Child sessions under the session they came from: subagents, forks, and sessions another session started or continued.
+- Every Claude Code and Codex session on this computer, in a tree: agent, then the folder the session worked in, then the session. Folders the Claude or Codex app made for a single chat are grouped under "Scratch folders".
+  - Claude Code: from `~/.claude/projects`, or `CLAUDE_CONFIG_DIR`.
+  - Codex: from `~/.codex/sessions` and `~/.codex/archived_sessions`, or the same folders in `CODEX_HOME`. Older compressed sessions are read too.
+- Child sessions under the session they came from: subagents, forks, sessions another session started or continued, and the threads a Codex session spawned (approval reviews included).
 - A search box that narrows the tree by title, folder or agent, and keeps each match's parents.
 - The whole transcript of the session you pick: your prompts, the agent's replies and thinking, tool calls and their results, and pictures (pasted images and screenshots tools took).
 
@@ -26,7 +28,7 @@ Ctrl (⌘ on macOS) with + and − makes the whole window larger or smaller, and
 
 In the search box, Enter or ↓ goes back to the tree and Esc clears the search.
 
-Agent Manager only reads these files; it never changes them. Other coding agents (Codex, Gemini CLI and more) are next.
+Agent Manager only reads these files; it never changes them. Other coding agents (Gemini CLI and more) are next.
 
 ## Download
 

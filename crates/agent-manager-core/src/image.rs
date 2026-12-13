@@ -69,6 +69,18 @@ pub fn decode(media_type: &str, base64: &str) -> Result<Picture, Unshown> {
     })
 }
 
+/// Reads a picture given as a `data:` URL (`data:image/png;base64,...`).
+/// A link to a file or a web page is not shown.
+pub fn decode_data_url(url: &str) -> Result<Picture, Unshown> {
+    let Some((media_type, data)) = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+    else {
+        return Err(Unshown::Format("a link".into()));
+    };
+    decode(media_type, data)
+}
+
 /// The width and height a picture's header gives, if it is readable.
 pub fn size(format: Format, b: &[u8]) -> Option<(u32, u32)> {
     let be16 = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32);
@@ -198,5 +210,15 @@ mod tests {
         );
         assert_eq!(decode("image/png", "not base64!"), Err(Unshown::Broken));
         assert_eq!(decode("image/jpeg", PNG), Err(Unshown::Broken));
+    }
+
+    #[test]
+    fn a_data_url_reads_and_a_link_is_not_shown() {
+        let picture = decode_data_url(&format!("data:image/png;base64,{PNG}")).unwrap();
+        assert_eq!((picture.width, picture.height), (3, 2));
+        assert_eq!(
+            decode_data_url("https://example.com/a.png"),
+            Err(Unshown::Format("a link".into()))
+        );
     }
 }

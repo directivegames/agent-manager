@@ -25,9 +25,9 @@ use crate::sessions::{
 const PEEK: u64 = 64 * 1024;
 /// Longest text kept for one part of a transcript, so one huge tool result
 /// cannot make the view slow.
-const MAX_TEXT: usize = 20_000;
-const MAX_TOOL_OUTPUT: usize = 4_000;
-const MAX_TOOL_INPUT: usize = 2_000;
+pub(crate) const MAX_TEXT: usize = 20_000;
+pub(crate) const MAX_TOOL_OUTPUT: usize = 4_000;
+pub(crate) const MAX_TOOL_INPUT: usize = 2_000;
 
 pub struct Claude {
     /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
@@ -438,7 +438,7 @@ fn picture(block: &Value, from_tool: bool) -> EntryKind {
 
 /// A tool call's input in brief: the field that says the most (the command,
 /// the file, the pattern), or else the whole input as JSON.
-fn tool_input(input: &Value) -> String {
+pub(crate) fn tool_input(input: &Value) -> String {
     const TELLING: [&str; 9] = [
         "command",
         "file_path",

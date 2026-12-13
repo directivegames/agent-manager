@@ -2,6 +2,7 @@
 //! everything that can be tested without a window lives here.
 
 pub mod claude;
+pub mod codex;
 pub mod image;
 pub mod sessions;
 pub mod settings;

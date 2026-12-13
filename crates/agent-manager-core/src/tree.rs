@@ -19,8 +19,8 @@ pub enum NodeId {
     Session(AgentKind, String),
 }
 
-/// The key of the folder that holds every one-off folder the Claude app
-/// makes for a single session.
+/// The key of the folder that holds every one-off folder an agent's app
+/// (Claude, Codex) makes for a single session.
 pub const SCRATCH: &str = "scratch";
 
 /// What a row shows.
@@ -93,11 +93,26 @@ impl SessionNode {
     }
 }
 
-/// Whether `path` is a folder the Claude app made for one session.
+/// Whether `path` is a folder an agent's app made for one session: the
+/// Claude app's scratch workspaces, or the dated folders the Codex app makes
+/// in `Documents/Codex`.
 pub fn is_scratch(path: &str) -> bool {
-    path.replace('\\', "/")
-        .to_lowercase()
-        .contains("/claude/scratch-workspaces/")
+    let path = path.replace('\\', "/").to_lowercase();
+    if path.contains("/claude/scratch-workspaces/") {
+        return true;
+    }
+    path.split_once("/documents/codex/")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .is_some_and(|day| {
+            day.len() == 10
+                && day.bytes().enumerate().all(|(i, b)| {
+                    if i == 4 || i == 7 {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
+        })
 }
 
 /// The last part of a path, for a folder's name.
@@ -174,7 +189,10 @@ impl Tree {
                             folder_name(&session.project).to_string()
                         },
                         path: if scratch {
-                            "Folders the Claude app made for one session".into()
+                            format!(
+                                "Folders the {} app made for one session",
+                                session.agent.app_name()
+                            )
                         } else {
                             session.project.clone()
                         },
@@ -565,6 +583,10 @@ mod tests {
         assert!(is_scratch(
             "/Users/me/Library/Application Support/Claude/scratch-workspaces/x"
         ));
+        assert!(is_scratch(
+            r"C:\Users\me\Documents\Codex\2026-09-15\find-x20"
+        ));
+        assert!(!is_scratch(r"C:\Users\me\Documents\Codex\notes"));
         assert!(!is_scratch(r"D:\work\grit"));
         assert_eq!(folder_name(r"D:\work\grit\"), "grit");
     }

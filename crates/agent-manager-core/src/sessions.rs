@@ -1,5 +1,5 @@
 //! What every coding agent's sessions look like to the app: a list of
-//! sessions, and the transcript of one. Each agent (Claude Code first) turns
+//! sessions, and the transcript of one. Each agent (Claude Code, Codex) turns
 //! its own files into these types.
 
 use std::path::PathBuf;
@@ -13,12 +13,23 @@ use crate::image::{Picture, Unshown};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Claude,
+    Codex,
 }
 
 impl AgentKind {
     pub fn label(self) -> &'static str {
         match self {
             AgentKind::Claude => "Claude Code",
+            AgentKind::Codex => "Codex",
+        }
+    }
+
+    /// The name of the agent's desktop app, which makes a folder of its own
+    /// for a chat that has no project.
+    pub fn app_name(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude",
+            AgentKind::Codex => "Codex",
         }
     }
 }
@@ -131,6 +142,9 @@ pub fn agents() -> Vec<Box<dyn Agent>> {
     if let Some(claude) = crate::claude::Claude::from_env() {
         found.push(Box::new(claude));
     }
+    if let Some(codex) = crate::codex::Codex::from_env() {
+        found.push(Box::new(codex));
+    }
     found
 }
 
@@ -156,6 +170,7 @@ pub fn load(session: &SessionInfo) -> Result<Vec<Entry>> {
             &session.path,
             session.child_kind() == Some(ChildKind::Subagent),
         ),
+        AgentKind::Codex => crate::codex::load_file(&session.path),
     }
 }
 

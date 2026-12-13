@@ -5,6 +5,7 @@ The release workflow fails if the section is missing.
 
 ## Unreleased
 
+- Codex sessions show next to Claude Code's: archived and compressed ones too, with the threads a session spawned under it, and pictures.
 - Ctrl (⌘) with + and − zooms the whole window, and Ctrl+0 puts it back to 100%, as in the other Directive Games apps.
 
 ## 0.1.0 (2026-12-12)
