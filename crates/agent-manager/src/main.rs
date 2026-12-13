@@ -61,6 +61,13 @@ fn main() {
                 || None,
                 cx,
             );
+            // The UI size (Ctrl or Cmd with plus, minus and zero), which
+            // dg-ui keeps in zoom.json.
+            dg_ui::zoom::init(
+                agent_manager_core::data_dir().join(dg_ui::zoom::FILE),
+                || None,
+                cx,
+            );
             add_menu(cx);
             let settings = Settings::load(&Settings::default_file());
             let options = WindowOptions {

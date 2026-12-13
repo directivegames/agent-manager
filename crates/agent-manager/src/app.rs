@@ -17,6 +17,7 @@ use agent_manager_core::tree::{self, Move, NodeId, Row, RowKind, Tree};
 use dg_ui::status_bar::StatusBar;
 use dg_ui::theme_button::ThemeButton;
 use dg_ui::update::UpdateStatus;
+use dg_ui::zoom::upx;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -31,8 +32,8 @@ const INDENT: f32 = 16.;
 /// How long the selection must rest on a session before its transcript is
 /// read, so holding an arrow key does not read every file on the way.
 const OPEN_DELAY: Duration = Duration::from_millis(120);
-/// The largest a picture in the transcript is drawn; larger ones are
-/// scaled down to fit.
+/// The largest a picture in the transcript is drawn at 100% zoom; larger
+/// ones are scaled down to fit.
 const PICTURE_MAX: (f32, f32) = (720., 540.);
 /// The key contexts of the tree and of the transcript, for their keys.
 const TREE: &str = "SessionTree";
@@ -392,9 +393,9 @@ impl MainView {
 
     /// Scrolls the transcript by `pages` screens and `lines` lines.
     fn scroll_transcript(&mut self, pages: f32, lines: f32, cx: &mut Context<Self>) {
-        let page = (self.transcript_list.viewport_bounds().size.height - px(LINE)).max(px(LINE));
+        let page = (self.transcript_list.viewport_bounds().size.height - upx(LINE)).max(upx(LINE));
         self.transcript_list
-            .scroll_by(page * pages + px(LINE * lines));
+            .scroll_by(page * pages + upx(LINE * lines));
         cx.notify();
     }
 
@@ -424,7 +425,7 @@ impl MainView {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let focused = self.tree_focus.is_focused(window);
         v_flex()
-            .w(px(380.))
+            .w(upx(380.))
             .h_full()
             .border_r_1()
             .border_color(border)
@@ -526,14 +527,14 @@ impl MainView {
         let row = &self.rows[ix];
         let is_selected = self.selected.as_ref() == Some(&row.id);
 
-        let chevron = div().w(px(14.)).flex_none().when(row.expandable, |d| {
+        let chevron = div().w(upx(14.)).flex_none().when(row.expandable, |d| {
             d.child(
                 Icon::new(if row.expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
                 })
-                .size(px(14.))
+                .size(upx(14.))
                 .text_color(muted),
             )
         });
@@ -591,8 +592,8 @@ impl MainView {
         div()
             .id(ix)
             .w_full()
-            .h(px(ROW_HEIGHT))
-            .pl(px(6. + INDENT * row.depth as f32))
+            .h(upx(ROW_HEIGHT))
+            .pl(upx(6. + INDENT * row.depth as f32))
             .pr_2()
             .flex()
             .items_center()
@@ -615,7 +616,7 @@ impl MainView {
                     })),
             )
             .when_some(icon, |d, icon| {
-                d.child(Icon::new(icon).size(px(14.)).text_color(if is_top {
+                d.child(Icon::new(icon).size(upx(14.)).text_color(if is_top {
                     accent
                 } else {
                     muted
@@ -878,14 +879,19 @@ fn render_entry(shown: &Shown, cx: &App) -> AnyElement {
             // Sized from the file's header, so the row does not change
             // height when the picture has been decoded.
             let frame = div()
-                .w(px(w + 2.))
-                .h(px(h + 2.))
+                .w(upx(w + 2.))
+                .h(upx(h + 2.))
                 .border_1()
                 .border_color(theme.border)
                 .rounded_md()
                 .overflow_hidden()
                 .when_some(shown.picture.clone(), |d, image| {
-                    d.child(img(image).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain))
+                    d.child(
+                        img(image)
+                            .w(upx(w))
+                            .h(upx(h))
+                            .object_fit(ObjectFit::Contain),
+                    )
                 });
             (
                 (

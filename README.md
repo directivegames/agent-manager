@@ -22,6 +22,8 @@ Finds and shows the session transcripts of Claude Code and other coding agents.
 | Tab | Go to the transcript | Go back to the tree |
 | / or Ctrl+F (⌘F) | Search | Search |
 
+Ctrl (⌘ on macOS) with + and − makes the whole window larger or smaller, and Ctrl+0 puts it back to 100%, as in the other Directive Games apps. The status bar shows the size when it is not 100%; click it to put it back.
+
 In the search box, Enter or ↓ goes back to the tree and Esc clears the search.
 
 Agent Manager only reads these files; it never changes them. Other coding agents (Codex, Gemini CLI and more) are next.

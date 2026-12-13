@@ -5,6 +5,8 @@ The release workflow fails if the section is missing.
 
 ## Unreleased
 
+- Ctrl (⌘) with + and − zooms the whole window, and Ctrl+0 puts it back to 100%, as in the other Directive Games apps.
+
 ## 0.1.0 (2026-12-12)
 
 - The first version of Agent Manager: shows your Claude Code sessions in a tree by agent and folder, with subagents, forks and continued sessions under the session they came from, searches them, and shows a session's whole transcript, pictures included.
