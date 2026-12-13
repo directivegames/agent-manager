@@ -7,6 +7,9 @@ The release workflow fails if the section is missing.
 
 - An agent's panel lists the skills it has with no setup: the skills Codex and Cursor come with, Claude Code's plugin skills, and the Claude app's own skills.
 - On a Mac, Claude Code and Codex no longer show as not installed when Agent Manager is opened from the Finder. It finds them where your shell, the installers and the Claude and ChatGPT apps put them.
+- Scratch folders come first under each agent.
+- Antigravity's skills are read from where it keeps them: `~/.gemini/config/skills` and its built-in skills, and in a project from `.agents`, `.agent`, `_agents` or `_agent` up to the repository's root. The home folder's `.agents/skills`, which Antigravity does not load, is no longer listed for it.
+- Sessions with no folder recorded (Antigravity's and Cursor's) no longer show the skills of whatever folder Agent Manager runs in.
 
 ## 0.3.3 (2026-12-13)
 

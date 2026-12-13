@@ -1524,6 +1524,13 @@ impl MainView {
         let mut body = PanelBody::default();
         match project {
             None => body.add(div().pt_4().text_sm().text_color(muted).child("Reading…")),
+            Some(project) if project.skills.is_empty() && project.memory.is_none() => body.add(
+                div()
+                    .pt_4()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("These sessions have no folder recorded, so there are no project skills or memory to show."),
+            ),
             Some(project) => {
                 let key = format!("{}:{path}", agent.label());
                 if let Some(memory) = &project.memory {

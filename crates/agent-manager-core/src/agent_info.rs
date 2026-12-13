@@ -5,7 +5,8 @@
 //!
 //! Each agent keeps these in its own place: Claude Code in `~/.claude`,
 //! Codex in `~/.codex` (and skills in `~/.agents`), Gemini CLI and
-//! Antigravity in `~/.gemini`, Cursor in `~/.cursor`. Besides the skills a
+//! Antigravity in `~/.gemini` (Antigravity's skills in `~/.gemini/config`),
+//! Cursor in `~/.cursor`. Besides the skills a
 //! user adds, agents load skills they come with, skills from plugins, and
 //! (for Claude Code in the Claude app) the app's own skills.
 
@@ -174,7 +175,23 @@ pub fn read_files(agent: AgentKind, home: &Path, app_data: &Path) -> Info {
             let gemini = home.join(".gemini");
             info.instructions = vec![note(&gemini.join("GEMINI.md"))];
             let antigravity = gemini.join("antigravity");
-            info.skills = skill_dirs(vec![antigravity.join("skills"), shared_skills(home)]);
+            // Antigravity's own guide (its built-in `agy-customizations`
+            // skill) names `~/.gemini/config` as the one place for the
+            // user's skills. Earlier versions of its app used their own
+            // folder, which is shown while it is still there.
+            info.skills = vec![skill_dir(
+                gemini.join("config").join("skills"),
+                SkillSource::Own,
+            )];
+            let old = antigravity.join("skills");
+            if old.is_dir() {
+                info.skills.push(skill_dir(old, SkillSource::Own));
+            }
+            let built_in = gemini
+                .join("antigravity-cli")
+                .join("builtin")
+                .join("skills");
+            info.skills.push(skill_dir(built_in, SkillSource::BuiltIn));
             let knowledge = antigravity.join("knowledge");
             info.memory = memory(knowledge_items(&knowledge), &knowledge);
         }
@@ -205,17 +222,19 @@ pub struct Project {
 /// Claude Code, the project's folder in `~/.claude/projects`, from
 /// [`claude_memory_dir`]).
 pub fn read_project(agent: AgentKind, folder: &Path, memory_dir: Option<&Path>) -> Project {
-    let own = match agent {
-        AgentKind::Claude => ".claude",
-        AgentKind::Codex => ".codex",
-        AgentKind::Gemini => ".gemini",
-        AgentKind::Cursor => ".cursor",
-        AgentKind::Antigravity => ".agent",
-    };
-    let mut dirs = vec![folder.join(own).join("skills")];
-    if agent != AgentKind::Claude {
-        dirs.push(shared_skills(folder));
+    // Sessions with no folder recorded sit under a name, not a path: there
+    // is nothing to read, and a relative path would read the app's own.
+    if !folder.is_absolute() {
+        return Project::default();
     }
+    let own = |name: &str| folder.join(name).join("skills");
+    let dirs = match agent {
+        AgentKind::Claude => vec![own(".claude")],
+        AgentKind::Codex => vec![own(".codex"), shared_skills(folder)],
+        AgentKind::Gemini => vec![own(".gemini"), shared_skills(folder)],
+        AgentKind::Cursor => vec![own(".cursor"), shared_skills(folder)],
+        AgentKind::Antigravity => antigravity_project_skills(folder),
+    };
     Project {
         skills: skill_dirs(dirs),
         memory: match (agent, memory_dir) {
@@ -223,6 +242,28 @@ pub fn read_project(agent: AgentKind, folder: &Path, memory_dir: Option<&Path>) 
             _ => None,
         },
     }
+}
+
+/// The skill folders Antigravity loads for a project, nearest first: in
+/// `.agents`, `.agent`, `_agents` or `_agent`, in the folder and in each
+/// folder above it up to the repository's root (the one with `.git`).
+/// `.agents/skills` in the folder itself is always listed, so an empty
+/// panel says where skills would go.
+fn antigravity_project_skills(folder: &Path) -> Vec<PathBuf> {
+    let root = folder.ancestors().find(|dir| dir.join(".git").exists());
+    let mut found = vec![shared_skills(folder)];
+    for dir in folder.ancestors() {
+        for name in [".agents", ".agent", "_agents", "_agent"] {
+            let skills = dir.join(name).join("skills");
+            if !found.contains(&skills) && skills.is_dir() {
+                found.push(skills);
+            }
+        }
+        if Some(dir) == root || root.is_none() {
+            break;
+        }
+    }
+    found
 }
 
 /// `.agents/skills` below `dir`: the skills folder several agents share.
@@ -1249,6 +1290,65 @@ mod tests {
         let sources: Vec<_> = codex.skills.iter().map(|d| d.source.clone()).collect();
         assert_eq!(sources, [SkillSource::Own, SkillSource::Shared]);
         assert_eq!(codex.memory, None);
+    }
+
+    #[test]
+    fn antigravity_reads_its_config_skills_and_its_built_in_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let gemini = home.join(".gemini");
+        write(&gemini.join("config/skills/release/SKILL.md"), "x");
+        write(
+            &gemini.join("antigravity-cli/builtin/skills/automation/SKILL.md"),
+            "x",
+        );
+        // Antigravity does not load the home folder's `.agents/skills`.
+        write(&home.join(".agents/skills/archify/SKILL.md"), "x");
+        let info = read_files(AgentKind::Antigravity, home, home);
+        assert_eq!(
+            listed(&info),
+            [
+                (SkillSource::Own, vec!["release"]),
+                (SkillSource::BuiltIn, vec!["automation"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn antigravity_project_skills_come_from_each_folder_up_to_the_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path();
+        let repo = outside.join("repo");
+        let folder = repo.join("game");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(&repo.join(".agents/skills/build/SKILL.md"), "x");
+        write(&folder.join("_agent/skills/levels/SKILL.md"), "x");
+        // Above the repository: not loaded.
+        write(&outside.join(".agents/skills/far/SKILL.md"), "x");
+
+        let project = read_project(AgentKind::Antigravity, &folder, None);
+        let names: Vec<&str> = project
+            .skills
+            .iter()
+            .flat_map(|d| &d.skills)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["levels", "build"]);
+        // The folder's own `.agents/skills` is listed even when missing.
+        assert_eq!(
+            project.skills[0].path,
+            folder.join(".agents").join("skills")
+        );
+    }
+
+    #[test]
+    fn sessions_with_no_folder_recorded_have_no_project_skills() {
+        let project = read_project(
+            AgentKind::Antigravity,
+            Path::new("No folder recorded"),
+            None,
+        );
+        assert_eq!(project, Project::default());
     }
 
     fn memory_dir_of(projects: &Path) -> PathBuf {
