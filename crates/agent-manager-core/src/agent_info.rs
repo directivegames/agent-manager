@@ -5,7 +5,9 @@
 //!
 //! Each agent keeps these in its own place: Claude Code in `~/.claude`,
 //! Codex in `~/.codex` (and skills in `~/.agents`), Gemini CLI and
-//! Antigravity in `~/.gemini`, Cursor in `~/.cursor`.
+//! Antigravity in `~/.gemini`, Cursor in `~/.cursor`. Besides the skills a
+//! user adds, agents load skills they come with, skills from plugins, and
+//! (for Claude Code in the Claude app) the app's own skills.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -60,12 +62,27 @@ pub struct Skill {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkillDir {
     pub path: PathBuf,
-    /// `.agents/skills`, which several agents load.
-    pub shared: bool,
+    /// Where the skills come from.
+    pub source: SkillSource,
     pub skills: Vec<Skill>,
     /// Why the folder could not be read, when it is there but unreadable,
     /// such as a link to a folder that is gone.
     pub error: Option<String>,
+}
+
+/// Where a folder of skills comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillSource {
+    /// The agent's own folder for the user's skills, or the project's.
+    Own,
+    /// `.agents/skills`, which several agents load.
+    Shared,
+    /// Skills that come with the agent.
+    BuiltIn,
+    /// The skills of a plugin, by its name.
+    Plugin(String),
+    /// The Claude app's own skills, which only its sessions load.
+    App,
 }
 
 /// Memory notes, and the folder or file that holds them.
@@ -95,7 +112,8 @@ pub fn read(agent: AgentKind) -> Info {
     let Some(home) = dirs::home_dir() else {
         return Info::default();
     };
-    let mut info = read_files(agent, &home);
+    let app_data = dirs::config_dir().unwrap_or_else(|| home.clone());
+    let mut info = read_files(agent, &home, &app_data);
     info.program = program_name(agent).and_then(find_program);
     info.version = info.program.as_deref().and_then(|program| {
         let out = run(program, &["--version"], Duration::from_secs(20)).ok()?;
@@ -104,15 +122,20 @@ pub fn read(agent: AgentKind) -> Info {
     info
 }
 
-/// The files part of [`read`], below `home`.
-pub fn read_files(agent: AgentKind, home: &Path) -> Info {
+/// The files part of [`read`], below `home`, and below `app_data` for
+/// what apps keep there (`~/Library/Application Support`, `%APPDATA%`).
+pub fn read_files(agent: AgentKind, home: &Path, app_data: &Path) -> Info {
     let mut info = Info::default();
     match agent {
         AgentKind::Claude => {
             let claude = home.join(".claude");
             info.instructions = with_imports(&claude.join("CLAUDE.md"), home);
             // Claude Code keeps memory per project.
-            info.skills = skill_dirs(vec![claude.join("skills")]);
+            info.skills = vec![skill_dir(claude.join("skills"), SkillSource::Own)];
+            info.skills.extend(plugin_dirs(claude_plugins(&claude)));
+            if let Some(dir) = claude_app_skills(app_data) {
+                info.skills.push(skill_dir(dir, SkillSource::App));
+            }
         }
         AgentKind::Codex => {
             let codex = home.join(".codex");
@@ -124,6 +147,11 @@ pub fn read_files(agent: AgentKind, home: &Path) -> Info {
             };
             info.instructions = vec![note(&path)];
             info.skills = skill_dirs(vec![codex.join("skills"), shared_skills(home)]);
+            // Codex keeps the skills it comes with in a hidden folder,
+            // which the walk through its own folder leaves out.
+            let system = codex.join("skills").join(".system");
+            info.skills.push(skill_dir(system, SkillSource::BuiltIn));
+            info.skills.extend(plugin_dirs(codex_plugins(&codex)));
             let memories = codex.join("memories");
             info.memory = memory(memory_files(&memories, 2), &memories);
         }
@@ -154,10 +182,12 @@ pub fn read_files(agent: AgentKind, home: &Path) -> Info {
         AgentKind::Cursor => {
             info.elsewhere =
                 Some("Cursor keeps its user rules and memories in its settings, not in files.");
-            info.skills = skill_dirs(vec![
-                home.join(".cursor").join("skills"),
-                shared_skills(home),
-            ]);
+            let cursor = home.join(".cursor");
+            info.skills = skill_dirs(vec![cursor.join("skills"), shared_skills(home)]);
+            info.skills.push(skill_dir(
+                cursor.join("skills-cursor"),
+                SkillSource::BuiltIn,
+            ));
         }
     }
     info
@@ -201,16 +231,189 @@ fn shared_skills(dir: &Path) -> PathBuf {
     dir.join(".agents").join("skills")
 }
 
+/// The user's or project's own skill folders, and `.agents/skills`.
 fn skill_dirs(paths: Vec<PathBuf>) -> Vec<SkillDir> {
     paths
         .into_iter()
-        .map(|path| SkillDir {
-            shared: path.parent().and_then(Path::file_name) == Some(".agents".as_ref()),
-            skills: skills(&path),
-            error: unreadable(&path),
-            path,
+        .map(|path| {
+            let shared = path.parent().and_then(Path::file_name) == Some(".agents".as_ref());
+            let source = if shared {
+                SkillSource::Shared
+            } else {
+                SkillSource::Own
+            };
+            skill_dir(path, source)
         })
         .collect()
+}
+
+fn skill_dir(path: PathBuf, source: SkillSource) -> SkillDir {
+    SkillDir {
+        source,
+        skills: skills(&path),
+        error: unreadable(&path),
+        path,
+    }
+}
+
+/// A folder for each plugin's skills, named after the plugin. Plugins
+/// that bring no skills, only tools, are left out.
+fn plugin_dirs(plugins: Vec<(String, PathBuf)>) -> Vec<SkillDir> {
+    plugins
+        .into_iter()
+        .map(|(name, path)| skill_dir(path, SkillSource::Plugin(name)))
+        .filter(|dir| !dir.skills.is_empty())
+        .collect()
+}
+
+/// The skills folders of the Claude Code plugins installed for the user
+/// and not turned off, by plugin name. `installed_plugins.json` says where
+/// each one is; `enabledPlugins` in `settings.json` turns one off.
+fn claude_plugins(claude: &Path) -> Vec<(String, PathBuf)> {
+    let read = |path: PathBuf| -> serde_json::Value {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    };
+    let installed = read(claude.join("plugins").join("installed_plugins.json"));
+    let settings = read(claude.join("settings.json"));
+    let Some(plugins) = installed["plugins"].as_object() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (id, installs) in plugins {
+        if settings["enabledPlugins"][id].as_bool() == Some(false) {
+            continue;
+        }
+        // One install per scope; an older file has the install itself.
+        let installs = match installs {
+            serde_json::Value::Array(list) => list.iter().collect(),
+            one => vec![one],
+        };
+        let user = installs.into_iter().find(|i| {
+            i["scope"].as_str().is_none_or(|s| s == "user") && i["installPath"].is_string()
+        });
+        let Some(path) = user.and_then(|i| i["installPath"].as_str()) else {
+            continue;
+        };
+        let skills = Path::new(path).join("skills");
+        if skills.is_dir() {
+            let name = id.split('@').next().unwrap_or(id).to_string();
+            found.push((name, skills));
+        }
+    }
+    found.sort_by_key(|(name, _)| name.to_lowercase());
+    found
+}
+
+/// The skills folders of the Codex plugins it keeps, by plugin name: the
+/// newest version of each, unless `config.toml` turns it off. A plugin in
+/// two marketplaces counts once.
+fn codex_plugins(codex: &Path) -> Vec<(String, PathBuf)> {
+    let config = std::fs::read_to_string(codex.join("config.toml")).unwrap_or_default();
+    let off = codex_plugins_off(&config);
+    let mut newest: Vec<(String, String, PathBuf)> = Vec::new();
+    for market in sub_dirs(&codex.join("plugins").join("cache")) {
+        let market_name = file_name(&market);
+        for plugin in sub_dirs(&market) {
+            let name = file_name(&plugin);
+            if off.contains(&format!("{name}@{market_name}")) {
+                continue;
+            }
+            let Some(version) = sub_dirs(&plugin)
+                .into_iter()
+                .filter(|v| v.join("skills").is_dir())
+                .reduce(newer_dir)
+            else {
+                continue;
+            };
+            let number = file_name(&version);
+            match newest.iter_mut().find(|(n, _, _)| *n == name) {
+                Some(seen) if is_newer(&number, &seen.1) => {
+                    *seen = (name, number, version.join("skills"))
+                }
+                Some(_) => {}
+                None => newest.push((name, number, version.join("skills"))),
+            }
+        }
+    }
+    let mut found: Vec<_> = newest.into_iter().map(|(n, _, p)| (n, p)).collect();
+    found.sort_by_key(|(name, _)| name.to_lowercase());
+    found
+}
+
+/// The plugins `config.toml` turns off, as `name@marketplace`: each
+/// `[plugins."name@marketplace"]` table with `enabled = false`.
+fn codex_plugins_off(config: &str) -> Vec<String> {
+    let mut off = Vec::new();
+    let mut table: Option<String> = None;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            table = line
+                .strip_prefix("[plugins.")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .map(|id| id.trim().trim_matches('"').to_string());
+        } else if let Some(id) = &table
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "enabled"
+            && value.split('#').next().unwrap_or("").trim() == "false"
+        {
+            off.push(id.clone());
+        }
+    }
+    off
+}
+
+/// The Claude app's own skills, which its sessions load as the
+/// `anthropic-skills` plugin. It keeps a copy for each account it was
+/// signed in to; the one it wrote last is the one in use.
+fn claude_app_skills(app_data: &Path) -> Option<PathBuf> {
+    let root = app_data
+        .join("Claude")
+        .join("local-agent-mode-sessions")
+        .join("skills-plugin");
+    sub_dirs(&root)
+        .iter()
+        .flat_map(|account| sub_dirs(account))
+        .map(|dir| dir.join("skills"))
+        .filter(|dir| dir.is_dir())
+        .max_by_key(|dir| {
+            std::fs::metadata(dir.with_file_name("manifest.json"))
+                .or_else(|_| std::fs::metadata(dir))
+                .and_then(|m| m.modified())
+                .ok()
+        })
+}
+
+/// The folders in `dir` that are not hidden, by name.
+fn sub_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Of two folders named after versions, the one with the newer version.
+fn newer_dir(a: PathBuf, b: PathBuf) -> PathBuf {
+    if is_newer(&file_name(&b), &file_name(&a)) {
+        b
+    } else {
+        a
+    }
 }
 
 /// Why a folder that is there cannot be listed; none when it can be, or
@@ -406,6 +609,10 @@ pub fn update_command(agent: AgentKind, info: &Info) -> Option<Vec<String>> {
             format!("{package}@latest"),
         ])
     };
+    // A copy inside an app updates with the app.
+    if program.to_string_lossy().contains(".app/Contents/") {
+        return None;
+    }
     match agent {
         AgentKind::Claude | AgentKind::Cursor => {
             Some(vec![program_name(agent)?.to_string(), "update".into()])
@@ -644,10 +851,18 @@ fn gemini_memories(text: &str) -> Option<String> {
     (!facts.is_empty()).then(|| facts.join("\n"))
 }
 
-/// A program on the PATH. On Windows npm installs `.cmd` files, so those
-/// count too.
+/// A program on the PATH, or where the agent's installer or app puts it
+/// when the PATH does not have it. An app started from the macOS Finder
+/// gets a short PATH, without what the user's shell adds.
 fn find_program(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    std::env::var_os("PATH")
+        .and_then(|path| on_path(name, &path))
+        .or_else(|| elsewhere::find(name))
+}
+
+/// A program in one of the folders of `path`. On Windows npm installs
+/// `.cmd` files, so those count too.
+fn on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) {
         ["exe", "cmd", "bat"]
             .iter()
@@ -656,7 +871,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
     } else {
         vec![name.to_string()]
     };
-    std::env::split_paths(&path)
+    std::env::split_paths(path)
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| p.is_file())
 }
@@ -726,6 +941,85 @@ mod os {
 
     pub fn command(program: &Path) -> Command {
         Command::new(program)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod elsewhere {
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    /// Looks in the PATH the user's shell sets, in the folders installers
+    /// use, and in the apps that bring their own copy.
+    pub fn find(name: &str) -> Option<PathBuf> {
+        if let Some(path) = shell_path()
+            && let Some(found) = super::on_path(name, path.as_ref())
+        {
+            return Some(found);
+        }
+        let home = dirs::home_dir()?;
+        let folders = [
+            home.join(".local").join("bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(found) = folders.iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+            return Some(found);
+        }
+        match name {
+            "claude" => claude_app_copy(&dirs::config_dir()?),
+            "codex" => Some(PathBuf::from(
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+            ))
+            .filter(|p| p.is_file()),
+            _ => None,
+        }
+    }
+
+    /// The PATH of the user's login shell, asked once: it reads the
+    /// user's startup files, which can take a moment.
+    fn shell_path() -> Option<&'static String> {
+        static PATH: OnceLock<Option<String>> = OnceLock::new();
+        PATH.get_or_init(|| {
+            const MARK: &str = "__agent_manager_path__";
+            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+            let script = format!("printf '{MARK}%s' \"$PATH\"");
+            let out = super::run(
+                Path::new(&shell),
+                &["-ilc", &script],
+                Duration::from_secs(5),
+            )
+            .ok()?;
+            let path = out.rsplit(MARK).next()?.lines().next()?.trim().to_string();
+            (!path.is_empty()).then_some(path)
+        })
+        .as_ref()
+    }
+
+    /// The newest copy of Claude Code that the Claude app keeps for its
+    /// own sessions.
+    fn claude_app_copy(app_data: &Path) -> Option<PathBuf> {
+        super::sub_dirs(&app_data.join("Claude").join("claude-code"))
+            .into_iter()
+            .reduce(super::newer_dir)
+            .and_then(|version| {
+                super::sub_dirs(&version)
+                    .into_iter()
+                    .map(|build| build.join("claude.app/Contents/MacOS/claude"))
+                    .find(|p| p.is_file())
+            })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod elsewhere {
+    use std::path::PathBuf;
+
+    /// Windows gives every app the user's PATH, so there is nowhere else
+    /// to look.
+    pub fn find(_name: &str) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -807,7 +1101,7 @@ mod tests {
             &home.join(".claude/skills/synced/copy/graphify/SKILL.md"),
             "---\nname: graphify\ndescription: graphs\n---\n",
         );
-        let info = read_files(AgentKind::Claude, home);
+        let info = read_files(AgentKind::Claude, home, home);
         let paths: Vec<_> = info.instructions.iter().map(|n| n.path.clone()).collect();
         assert_eq!(
             paths,
@@ -840,18 +1134,126 @@ mod tests {
             &home.join(".codex/memories/2026/shell.md"),
             "Uses PowerShell.",
         );
-        let info = read_files(AgentKind::Codex, home);
+        let info = read_files(AgentKind::Codex, home, home);
         let dirs: Vec<_> = info
             .skills
             .iter()
-            .map(|d| (d.shared, d.skills[0].name.as_str()))
+            .filter(|d| !d.skills.is_empty())
+            .map(|d| (d.source.clone(), d.skills[0].name.as_str()))
             .collect();
-        assert_eq!(dirs, [(false, "imagegen"), (true, "archify")]);
+        assert_eq!(
+            dirs,
+            [
+                (SkillSource::Own, "imagegen"),
+                (SkillSource::Shared, "archify")
+            ]
+        );
         assert_eq!(skill_count(&info.skills), 2);
         let memory = info.memory.unwrap();
         assert_eq!(memory.path, home.join(".codex").join("memories"));
         assert_eq!(memory.files[0].name, "shell");
         assert_eq!(memory.files[0].text, "Uses PowerShell.");
+    }
+
+    /// Each folder that holds skills, as its source and its skills' names.
+    fn listed(info: &Info) -> Vec<(SkillSource, Vec<&str>)> {
+        info.skills
+            .iter()
+            .filter(|d| !d.skills.is_empty())
+            .map(|d| {
+                let names = d.skills.iter().map(|s| s.name.as_str()).collect();
+                (d.source.clone(), names)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codex_lists_its_system_skills_and_the_newest_of_each_plugin() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let codex = home.join(".codex");
+        write(&codex.join("skills/.system/imagegen/SKILL.md"), "x");
+        let cache = codex.join("plugins/cache");
+        write(
+            &cache.join("bundled/pdf/1.0.9/skills/old-pdf/SKILL.md"),
+            "x",
+        );
+        write(&cache.join("bundled/pdf/1.0.10/skills/pdf/SKILL.md"), "x");
+        // The same plugin from another marketplace, older: counted once.
+        write(&cache.join("remote/pdf/0.5.0/skills/older/SKILL.md"), "x");
+        write(
+            &cache.join("remote/pages/0.1.47/skills/write-page/SKILL.md"),
+            "x",
+        );
+        write(&cache.join("remote/off/1.0.0/skills/hidden/SKILL.md"), "x");
+        write(
+            &codex.join("config.toml"),
+            "[plugins.\"pdf@bundled\"]\nenabled = true\n\n[plugins.\"off@remote\"]\nenabled = false # not now\n",
+        );
+        let info = read_files(AgentKind::Codex, home, home);
+        assert_eq!(
+            listed(&info),
+            [
+                (SkillSource::BuiltIn, vec!["imagegen"]),
+                (SkillSource::Plugin("pages".into()), vec!["write-page"]),
+                (SkillSource::Plugin("pdf".into()), vec!["pdf"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_lists_the_skills_it_comes_with() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        write(
+            &home.join(".cursor/skills-cursor/create-rule/SKILL.md"),
+            "x",
+        );
+        write(
+            &home.join(".cursor/skills-cursor/.sync-manifest.json"),
+            "{}",
+        );
+        let info = read_files(AgentKind::Cursor, home, home);
+        assert_eq!(listed(&info), [(SkillSource::BuiltIn, vec!["create-rule"])]);
+    }
+
+    #[test]
+    fn claude_lists_its_turned_on_plugins_and_the_claude_apps_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let claude = home.join(".claude");
+        let review = home.join("cache/review/1.0.0");
+        let off = home.join("cache/off/1.0.0");
+        write(&review.join("skills/code-review/SKILL.md"), "x");
+        write(&off.join("skills/hidden/SKILL.md"), "x");
+        let installed = serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "review@official": [{"scope": "user", "installPath": review}],
+                "off@official": [{"scope": "user", "installPath": off}],
+            }
+        });
+        write(
+            &claude.join("plugins/installed_plugins.json"),
+            &installed.to_string(),
+        );
+        write(
+            &claude.join("settings.json"),
+            r#"{"enabledPlugins": {"review@official": true, "off@official": false}}"#,
+        );
+        let app_data = home.join("app-data");
+        let app = app_data.join("Claude/local-agent-mode-sessions/skills-plugin/org/account");
+        write(&app.join("manifest.json"), "{}");
+        write(&app.join("skills/docx/SKILL.md"), "x");
+
+        let info = read_files(AgentKind::Claude, home, &app_data);
+        assert_eq!(
+            listed(&info),
+            [
+                (SkillSource::Plugin("review".into()), vec!["code-review"]),
+                (SkillSource::App, vec!["docx"]),
+            ]
+        );
     }
 
     #[test]
@@ -864,7 +1266,7 @@ mod tests {
             r#"{"title":"Build steps","summary":"How it builds"}"#,
         );
         write(&item.join("artifacts/overview.md"), "Run cargo build.");
-        let info = read_files(AgentKind::Antigravity, home);
+        let info = read_files(AgentKind::Antigravity, home, home);
         let files = info.memory.unwrap().files;
         assert_eq!(files[0].name, "Build steps");
         assert_eq!(files[0].description, "How it builds");
@@ -923,8 +1325,8 @@ mod tests {
 
         // Codex looks in the shared folder too, and keeps no project memory.
         let codex = read_project(AgentKind::Codex, &folder, None);
-        let shared: Vec<_> = codex.skills.iter().map(|d| d.shared).collect();
-        assert_eq!(shared, [false, true]);
+        let sources: Vec<_> = codex.skills.iter().map(|d| d.source.clone()).collect();
+        assert_eq!(sources, [SkillSource::Own, SkillSource::Shared]);
         assert_eq!(codex.memory, None);
     }
 
@@ -959,6 +1361,11 @@ mod tests {
             "claude update"
         );
         info.program = None;
+        assert_eq!(update_command(AgentKind::Claude, &info), None);
+        // The copy the Claude app keeps updates with the app.
+        info.program = Some(PathBuf::from(
+            "/Users/me/Library/Application Support/Claude/claude-code/2.1.345/abc/claude.app/Contents/MacOS/claude",
+        ));
         assert_eq!(update_command(AgentKind::Claude, &info), None);
     }
 }

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use agent_manager_core::agent_info::{self, Info, Memory, Project, SkillDir};
+use agent_manager_core::agent_info::{self, Info, Memory, Project, SkillDir, SkillSource};
 use agent_manager_core::clipboard;
 use agent_manager_core::image::{self as picture, Unshown};
 use agent_manager_core::sessions::{
@@ -1869,8 +1869,12 @@ impl MainView {
             .filter(|(_, d)| !d.skills.is_empty())
         {
             let mut label = format!("{} · {}", dir.path.display(), dir.skills.len());
-            if dir.shared {
-                label.push_str(" · shared by agents");
+            match &dir.source {
+                SkillSource::Own => {}
+                SkillSource::Shared => label.push_str(" · shared by agents"),
+                SkillSource::BuiltIn => label.push_str(" · built in"),
+                SkillSource::Plugin(name) => label.push_str(&format!(" · plugin {name}")),
+                SkillSource::App => label.push_str(" · the Claude app's, for its sessions"),
             }
             body.add(
                 h_flex()
