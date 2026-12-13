@@ -1766,62 +1766,33 @@ impl MainView {
     }
 
     /// A skill or memory note: its name, and when opened, its Markdown.
-    /// An opened skill also shows its folder, where it comes from when
-    /// that is not the agent's own folder, and a button to open the folder.
-    fn note_row(&self, key: String, note: NoteRow, cx: &mut Context<Self>) -> Div {
-        let NoteRow {
-            number,
-            name,
-            path,
-            text,
-            source,
-        } = note;
+    fn note_row(
+        &self,
+        key: String,
+        number: Option<usize>,
+        name: &str,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let open = self.panel_open.contains(&key);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let preview = open.then(|| {
             let body = agent_info::body(text).trim();
             let body = if body.is_empty() { "(empty)" } else { body };
-            let folder = source.zip(path.parent()).map(|(source, folder)| {
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .children(source_label(source).map(|l| div().flex_none().child(l)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme.mono_font_family.clone())
-                            .child(folder.display().to_string()),
-                    )
-                    .child(reveal_button(
-                        format!("reveal-{key}").into(),
-                        folder.to_path_buf(),
-                        true,
-                    ))
-            });
-            v_flex()
+            div()
                 .ml_5()
                 .mt_1()
                 .mb_2()
-                .gap_1()
-                .children(folder)
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .text_sm()
                 .child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_sm()
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("md-{key}")),
-                                body.to_string(),
-                            )
-                            .selectable(true),
-                        ),
+                    TextView::markdown(SharedString::from(format!("md-{key}")), body.to_string())
+                        .selectable(true),
                 )
         });
         let lit = self.cursor_frame(&key, cx);
@@ -1858,8 +1829,8 @@ impl MainView {
         )
     }
 
-    /// Skills, folded until opened: numbered, in the order the agent looks
-    /// through its folders. An opened skill shows where it is.
+    /// Skills, folded until opened: numbered, under the folder each came
+    /// from, with a button to open the folder.
     fn skills_section(
         &self,
         body: &mut PanelBody,
@@ -1875,7 +1846,7 @@ impl MainView {
             return;
         }
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
         if total == 0 {
             let names: Vec<String> = dirs.iter().map(|d| d.path.display().to_string()).collect();
             let errors = dirs
@@ -1892,29 +1863,61 @@ impl MainView {
             return;
         }
         let mut number = 0;
-        for dir in dirs.iter().filter(|d| !d.skills.is_empty()) {
+        for (d, dir) in dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.skills.is_empty())
+        {
+            let mut label = format!("{} · {}", dir.path.display(), dir.skills.len());
+            match &dir.source {
+                SkillSource::Own => {}
+                SkillSource::Shared => label.push_str(" · shared by agents"),
+                SkillSource::BuiltIn => label.push_str(" · built in"),
+                SkillSource::Plugin(name) => label.push_str(&format!(" · plugin {name}")),
+                SkillSource::App => label.push_str(" · the Claude app's, for its sessions"),
+            }
+            body.add(
+                h_flex()
+                    .pl_6()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(mono.clone())
+                            .child(label),
+                    )
+                    .child(reveal_button(
+                        format!("reveal-skills-{d}").into(),
+                        dir.path.clone(),
+                        true,
+                    )),
+            );
             for skill in dir.skills.iter().take(MAX_LISTED) {
                 number += 1;
                 let item = format!("{key}/{}", skill.path.display());
-                let note = NoteRow {
-                    number: Some(number),
-                    name: &skill.name,
-                    path: &skill.path,
-                    text: &skill.text,
-                    source: Some(&dir.source),
-                };
-                let row = self.note_row(item.clone(), note, cx);
+                let row = self.note_row(
+                    item.clone(),
+                    Some(number),
+                    &skill.name,
+                    &skill.path,
+                    &skill.text,
+                    cx,
+                );
                 body.add_item(item, Some(key.clone()), true, row.pl_5());
             }
             if dir.skills.len() > MAX_LISTED {
-                let more = dir.skills.len() - MAX_LISTED;
-                number += more;
+                number += dir.skills.len() - MAX_LISTED;
                 body.add(
                     div()
                         .pl_6()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("and {more} more in {}", dir.path.display())),
+                        .child(format!("and {} more", dir.skills.len() - MAX_LISTED)),
                 );
             }
         }
@@ -1947,14 +1950,7 @@ impl MainView {
         }
         for file in memory.files.iter().take(MAX_LISTED) {
             let item = format!("{key}/{}", file.path.display());
-            let note = NoteRow {
-                number: None,
-                name: &file.name,
-                path: &file.path,
-                text: &file.text,
-                source: None,
-            };
-            let row = self.note_row(item.clone(), note, cx);
+            let row = self.note_row(item.clone(), None, &file.name, &file.path, &file.text, cx);
             body.add_item(item, Some(key.clone()), true, row.pl_5());
         }
         if memory.files.len() > MAX_LISTED {
@@ -2425,17 +2421,6 @@ struct PanelBody {
     items: Vec<PanelItem>,
 }
 
-/// What a skill or memory note row shows.
-struct NoteRow<'a> {
-    /// Skills are numbered; memory notes are not.
-    number: Option<usize>,
-    name: &'a str,
-    path: &'a Path,
-    text: &'a str,
-    /// For a skill, where its folder comes from.
-    source: Option<&'a SkillSource>,
-}
-
 /// A stop for the keys in a panel.
 #[derive(Clone)]
 struct PanelItem {
@@ -2505,18 +2490,6 @@ fn section_title(text: &str) -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.to_uppercase())
-}
-
-/// Where a skills folder comes from, when it is not the agent's or the
-/// project's own folder.
-fn source_label(source: &SkillSource) -> Option<String> {
-    match source {
-        SkillSource::Own => None,
-        SkillSource::Shared => Some("Shared by agents".into()),
-        SkillSource::BuiltIn => Some("Built in".into()),
-        SkillSource::Plugin(name) => Some(format!("Plugin {name}")),
-        SkillSource::App => Some("The Claude app's, for its sessions".into()),
-    }
 }
 
 /// A button that shows a file in the file manager, or opens a folder.
