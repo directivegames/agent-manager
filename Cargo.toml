@@ -5,7 +5,7 @@ members = ["crates/agent-manager-core", "crates/agent-manager", "xtask"]
 default-members = ["crates/agent-manager-core", "crates/agent-manager"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 # The updater reads owner/name from here (CARGO_PKG_REPOSITORY, through

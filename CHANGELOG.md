@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.0 (2026-12-13)
 
 - Cursor, Gemini CLI and Antigravity sessions show too. Cursor sessions sit under the folder they worked in, found from Cursor's own records or on the disk. For the Antigravity app, whose conversations are encrypted, the documents it wrote are shown.
 - Tool results are folded to one line until you click them.
