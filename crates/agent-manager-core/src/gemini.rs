@@ -299,6 +299,7 @@ pub fn scan_file(path: &Path, folder: &str) -> Result<Option<SessionInfo>> {
         size: meta.len(),
         parent,
         profile: None,
+        account: None,
     }))
 }
 

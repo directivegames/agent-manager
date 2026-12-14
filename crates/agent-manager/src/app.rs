@@ -18,7 +18,7 @@ use agent_manager_core::agent_info::{self, Info, Memory, Note, Project, SkillDir
 use agent_manager_core::clipboard;
 use agent_manager_core::image::{self as picture, Unshown};
 use agent_manager_core::sessions::{
-    self, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo,
+    self, Account, AgentKind, ChildKind, Entry, EntryKind, KnownFrom, Role, SessionInfo,
 };
 use agent_manager_core::settings::Settings;
 use agent_manager_core::shared;
@@ -173,6 +173,8 @@ pub struct MainView {
     query: String,
     /// Every session found, newest first.
     sessions: Vec<SessionInfo>,
+    /// Each organization's colour on its sessions' tags, by its id.
+    account_colors: HashMap<String, Hsla>,
     /// Session id to index in `sessions`.
     by_id: HashMap<String, usize>,
     tree: Tree,
@@ -301,6 +303,7 @@ impl MainView {
             search,
             query: String::new(),
             sessions: Vec::new(),
+            account_colors: HashMap::new(),
             by_id: HashMap::new(),
             tree: Tree::default(),
             rows: Vec::new(),
@@ -390,6 +393,7 @@ impl MainView {
                     .enumerate()
                     .map(|(i, s)| (s.id.clone(), i))
                     .collect();
+                this.account_colors = account_colors(&found);
                 this.sessions = found;
                 this.status = if errors.is_empty() {
                     "".into()
@@ -1185,77 +1189,79 @@ impl MainView {
             )
         });
 
-        let (icon, name, meta, badge): (Option<Icon>, String, String, Option<SharedString>) =
-            match &row.kind {
-                RowKind::Shared => {
-                    let problems = self.shared.setup.as_ref().map_or(0, |s| s.problems());
-                    let (color, meta) = if problems > 0 {
-                        (theme.warning, format!("{problems} to fix"))
-                    } else {
-                        (theme.link, "~/.agents".into())
-                    };
-                    (
-                        Some(Icon::new(IconName::Link).text_color(color)),
-                        "Shared setup".into(),
-                        meta,
-                        None,
-                    )
-                }
-                RowKind::Agent { agent, folders } => (
+        // A tag's text, and its colour if it has one of its own.
+        type Tag = Option<(SharedString, Option<Hsla>)>;
+        let (icon, name, meta, badge): (Option<Icon>, String, String, Tag) = match &row.kind {
+            RowKind::Shared => {
+                let problems = self.shared.setup.as_ref().map_or(0, |s| s.problems());
+                let (color, meta) = if problems > 0 {
+                    (theme.warning, format!("{problems} to fix"))
+                } else {
+                    (theme.link, "~/.agents".into())
+                };
+                (
+                    Some(Icon::new(IconName::Link).text_color(color)),
+                    "Shared setup".into(),
+                    meta,
                     None,
-                    agent.label().to_string(),
-                    plural(*folders, "folder"),
-                    None,
-                ),
-                RowKind::Profile { name, folders, .. } => (
-                    Some(Icon::new(IconName::User).text_color(muted)),
-                    name.clone(),
-                    plural(*folders, "folder"),
-                    None,
-                ),
-                RowKind::Folder {
-                    name,
-                    scratch,
-                    sessions,
-                    ..
-                } => (
-                    Some(if *scratch {
-                        Icon::new(IconName::Inbox).text_color(muted)
-                    } else {
-                        Icon::empty()
-                            .path("icons/folder-solid.svg")
-                            .text_color(folder_color())
-                    }),
-                    name.clone(),
-                    sessions.to_string(),
-                    None,
-                ),
-                RowKind::Session { index, children } => {
-                    let session = &self.sessions[*index];
-                    let kind = session.child_kind();
-                    let icon = kind.map(|k| {
-                        Icon::new(match k {
-                            ChildKind::Subagent => IconName::Bot,
-                            ChildKind::Fork => IconName::GitFork,
-                            ChildKind::Started => IconName::CornerDownRight,
-                            ChildKind::Continued => IconName::IterationCw,
-                        })
-                        .text_color(muted)
-                    });
-                    let age = sessions::age(session.modified, now);
-                    let meta = if *children > 0 {
-                        format!("{children} · {age}")
-                    } else {
-                        age
-                    };
-                    (
-                        icon,
-                        session.title.clone(),
-                        meta,
-                        kind.map(|k| SharedString::from(k.label())),
-                    )
-                }
-            };
+                )
+            }
+            RowKind::Agent { agent, folders } => (
+                None,
+                agent.label().to_string(),
+                plural(*folders, "folder"),
+                None,
+            ),
+            RowKind::Profile { name, folders, .. } => (
+                Some(Icon::new(IconName::User).text_color(muted)),
+                name.clone(),
+                plural(*folders, "folder"),
+                None,
+            ),
+            RowKind::Folder {
+                name,
+                scratch,
+                sessions,
+                ..
+            } => (
+                Some(if *scratch {
+                    Icon::new(IconName::Inbox).text_color(muted)
+                } else {
+                    Icon::empty()
+                        .path("icons/folder-solid.svg")
+                        .text_color(folder_color())
+                }),
+                name.clone(),
+                sessions.to_string(),
+                None,
+            ),
+            RowKind::Session { index, children } => {
+                let session = &self.sessions[*index];
+                let kind = session.child_kind();
+                let icon = kind.map(|k| {
+                    Icon::new(match k {
+                        ChildKind::Subagent => IconName::Bot,
+                        ChildKind::Fork => IconName::GitFork,
+                        ChildKind::Started => IconName::CornerDownRight,
+                        ChildKind::Continued => IconName::IterationCw,
+                    })
+                    .text_color(muted)
+                });
+                let age = sessions::age(session.modified, now);
+                let meta = if *children > 0 {
+                    format!("{children} · {age}")
+                } else {
+                    age
+                };
+                // A child shows how it came from its parent; a Claude
+                // Code session shows the account it ran as.
+                let tag = match kind {
+                    Some(k) => Some((SharedString::from(k.label()), None)),
+                    None => account_tag(session, &self.account_colors),
+                };
+                (icon, session.title.clone(), meta, tag)
+            }
+        };
         let is_top = matches!(row.kind, RowKind::Agent { .. } | RowKind::Shared);
 
         div()
@@ -1302,15 +1308,15 @@ impl MainView {
                     .when(is_top, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(name),
             )
-            .when_some(badge, |d, badge| {
+            .when_some(badge, |d, (badge, color)| {
                 d.child(
                     div()
                         .flex_none()
                         .px_1p5()
                         .rounded_sm()
-                        .bg(muted_bg)
+                        .bg(color.map_or(muted_bg, |c| c.opacity(0.14)))
                         .text_xs()
-                        .text_color(muted)
+                        .text_color(color.unwrap_or(muted))
                         .child(badge),
                 )
             })
@@ -2444,14 +2450,30 @@ impl MainView {
                             ),
                     )
                     .child(div().text_xs().text_color(muted).child(format!(
-                        "{}{} · {folder}{}",
+                        "{}{}{} · {folder}{}",
                         agent.label(),
                         session
                             .profile
                             .as_ref()
                             .map_or(String::new(), |p| format!(" ({p})")),
+                        match &session.account {
+                            Some(a) if sessions::SHOW_ACCOUNTS && a.is_known() => format!(
+                                " · {} (account {}, {})",
+                                a.label(),
+                                sessions::short_id(&a.account_id),
+                                if a.known_from == KnownFrom::DesktopApp {
+                                    "from the desktop app"
+                                } else {
+                                    "from Remote Control"
+                                }
+                            ),
+                            _ => String::new(),
+                        },
                         session.path.display()
                     )))
+                    .when_some(unknown_account(session), |d, text| {
+                        d.child(div().text_xs().text_color(muted).child(text))
+                    })
                     .when_some(stats, |d, stats| {
                         d.child(div().text_xs().text_color(muted).child(stats))
                     }),
@@ -2871,6 +2893,57 @@ fn section_rule(rule: bool, border: Hsla) -> Div {
         .min_w_0()
         .mt_3()
         .when(rule, |d| d.pt_3().border_t_1().border_color(border))
+}
+
+/// The tag a Claude Code session's row shows: its organization, in a
+/// colour of its own, or "Unknown" when that can't be worked out.
+fn account_tag(
+    session: &SessionInfo,
+    colors: &HashMap<String, Hsla>,
+) -> Option<(SharedString, Option<Hsla>)> {
+    if !sessions::SHOW_ACCOUNTS || session.agent != AgentKind::Claude {
+        return None;
+    }
+    Some(match &session.account {
+        Some(a) if a.is_known() => (a.label().into(), colors.get(&a.organization_id).copied()),
+        _ => ("Unknown".into(), None),
+    })
+}
+
+/// A colour for each organization the sessions ran as, in the order of
+/// their ids, so each keeps its colour from one start to the next and the
+/// first six differ.
+fn account_colors(sessions: &[SessionInfo]) -> HashMap<String, Hsla> {
+    // Violet, teal, orange, blue, green, pink.
+    const HUES: [f32; 6] = [0.73, 0.47, 0.07, 0.58, 0.3, 0.93];
+    let mut ids: Vec<&str> = sessions
+        .iter()
+        .filter_map(|s| s.account.as_ref().filter(|a| a.is_known()))
+        .map(|a| a.organization_id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .enumerate()
+        .map(|(i, id)| (id.to_string(), hsla(HUES[i % HUES.len()], 0.55, 0.45, 1.)))
+        .collect()
+}
+
+/// What the transcript header says of a Claude Code session whose account
+/// can't be worked out, with who its profile is signed in to now.
+fn unknown_account(session: &SessionInfo) -> Option<String> {
+    if !sessions::SHOW_ACCOUNTS
+        || session.agent != AgentKind::Claude
+        || session.account.as_ref().is_some_and(Account::is_known)
+    {
+        return None;
+    }
+    let mut text = "Unknown account: the desktop app has no record of this session, and the transcript doesn't say.".to_string();
+    if let Some(now) = &session.account {
+        let profile = session.profile.as_deref().unwrap_or("~/.claude");
+        text.push_str(&format!(" {profile} is signed in to {} now.", now.label()));
+    }
+    Some(text)
 }
 
 /// A small pill after a section's title: a count, or how the section

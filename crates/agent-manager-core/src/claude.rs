@@ -7,10 +7,19 @@
 //! `<project>/<parent id>/subagents/agent-<id>.jsonl`, with its type and task
 //! in `agent-<id>.meta.json` beside it. A session that was started, forked or
 //! continued from another one says so in a `derived-from` record.
+//!
+//! Accounts: a transcript does not say which Claude account ran it, except
+//! with Remote Control on (a `bridge-session` record names the owner). The
+//! Claude desktop app files its own record of each of its sessions under
+//! `claude-code-sessions/<account id>/<organization id>/` in its data
+//! folder, with the transcript's id in it. Each profile's `.claude.json`
+//! says who it is signed in to now, and names that organization.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use serde_json::Value;
@@ -20,7 +29,8 @@ use crate::usage::Usage;
 use crate::image::{self, Unshown};
 
 use crate::sessions::{
-    Agent, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo, cut, one_line,
+    Account, Agent, AgentKind, ChildKind, Entry, EntryKind, KnownFrom, Role, SessionInfo, cut,
+    one_line,
 };
 
 /// How much of the start and of the end of a file a scan reads.
@@ -36,6 +46,20 @@ pub struct Claude {
     root: PathBuf,
     /// The profile's name, given to each of its sessions.
     profile: Option<String>,
+    /// Who the profile is signed in to now.
+    signed_in: Option<Account>,
+    /// What every profile shares to find a session's account.
+    accounts: Arc<Accounts>,
+}
+
+/// What is known about accounts across profiles.
+#[derive(Debug, Default)]
+struct Accounts {
+    /// The desktop app's records: a transcript's id, and the account and
+    /// organization it is filed under.
+    desktop: HashMap<String, (String, String)>,
+    /// Organization names by id, from every profile's sign-in.
+    names: HashMap<String, String>,
 }
 
 impl Claude {
@@ -43,6 +67,8 @@ impl Claude {
         Self {
             root,
             profile: None,
+            signed_in: None,
+            accounts: Arc::default(),
         }
     }
 
@@ -52,14 +78,126 @@ impl Claude {
             return Vec::new();
         };
         let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-        profile_roots(&home, config_dir)
+        let roots = profile_roots(&home, config_dir);
+        if !crate::sessions::SHOW_ACCOUNTS {
+            return roots
+                .into_iter()
+                .map(|root| Self {
+                    profile: profile_name(&home, &root),
+                    ..Self::new(root)
+                })
+                .collect();
+        }
+        let signed_in: Vec<Option<Account>> = roots
+            .iter()
+            .map(|root| sign_in(&config_file(&home, root)))
+            .collect();
+        let desktop = dirs::config_dir()
+            .map(|dir| desktop_records(&dir.join("Claude").join("claude-code-sessions")))
+            .unwrap_or_default();
+        let accounts = Arc::new(Accounts {
+            desktop,
+            names: names(signed_in.iter().flatten()),
+        });
+        roots
             .into_iter()
-            .map(|root| Self {
+            .zip(signed_in)
+            .map(|(root, signed_in)| Self {
                 profile: profile_name(&home, &root),
                 root,
+                signed_in,
+                accounts: accounts.clone(),
             })
             .collect()
     }
+
+    /// The account a session ran as: from the desktop app's record, else
+    /// from the transcript, else a guess from who is signed in now.
+    fn account(&self, session: &SessionInfo) -> Option<Account> {
+        // A subagent's id is `<session id>/agent-<id>`: it ran as its parent.
+        let id = session.id.split('/').next().unwrap_or(&session.id);
+        let mut account = match self.accounts.desktop.get(id) {
+            Some((account, organization)) => Some(Account {
+                account_id: account.clone(),
+                organization_id: organization.clone(),
+                organization: None,
+                known_from: KnownFrom::DesktopApp,
+            }),
+            None => session.account.clone().or_else(|| self.signed_in.clone()),
+        }?;
+        if account.organization.is_none() {
+            account.organization = self.accounts.names.get(&account.organization_id).cloned();
+        }
+        Some(account)
+    }
+}
+
+/// Where a profile keeps its settings and sign-in: `~/.claude.json` for
+/// `~/.claude`, and `.claude.json` inside any other profile's folder.
+fn config_file(home: &Path, root: &Path) -> PathBuf {
+    if root == home.join(".claude") {
+        home.join(".claude.json")
+    } else {
+        root.join(".claude.json")
+    }
+}
+
+/// Who a profile is signed in to, from its `.claude.json`.
+fn sign_in(config: &Path) -> Option<Account> {
+    let config: Value = serde_json::from_slice(&std::fs::read(config).ok()?).ok()?;
+    let oauth = config.get("oauthAccount")?;
+    let text = |key: &str| oauth.get(key).and_then(Value::as_str).map(String::from);
+    Some(Account {
+        account_id: text("accountUuid")?,
+        organization_id: text("organizationUuid")?,
+        organization: text("organizationName"),
+        known_from: KnownFrom::SignedInNow,
+    })
+}
+
+/// Organization names by id.
+fn names<'a>(accounts: impl Iterator<Item = &'a Account>) -> HashMap<String, String> {
+    accounts
+        .filter_map(|a| Some((a.organization_id.clone(), a.organization.clone()?)))
+        .collect()
+}
+
+/// The desktop app's session records under `dir`
+/// (`<account id>/<organization id>/<record>.json`): each transcript id
+/// they name, with the account and organization it is filed under.
+fn desktop_records(dir: &Path) -> HashMap<String, (String, String)> {
+    let mut found = HashMap::new();
+    let folders = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect::<Vec<_>>()
+    };
+    for (account, path) in folders(dir) {
+        for (organization, path) in folders(&path) {
+            for file in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let Some(record) = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                else {
+                    continue;
+                };
+                for key in ["cliSessionId", "lastAssistantCliSessionId"] {
+                    if let Some(id) = record.get(key).and_then(Value::as_str) {
+                        found.insert(id.to_string(), (account.clone(), organization.clone()));
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The folders of the Claude Code profiles that have sessions (a `projects`
@@ -110,6 +248,7 @@ impl Agent for Claude {
             .flat_map(|dir| scan_project(&dir.path()))
             .map(|s| SessionInfo {
                 profile: self.profile.clone(),
+                account: self.account(&s),
                 ..s
             })
             .collect();
@@ -180,6 +319,7 @@ pub fn scan_subagents(dir: &Path) -> Vec<SessionInfo> {
                     size: meta.len(),
                     parent: None,
                     profile: None,
+                    account: None,
                 }
             }
             None => match scan_file(&path) {
@@ -248,6 +388,7 @@ pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
     let mut title = None;
     let mut talk = false;
     let mut parent = None;
+    let mut account = None;
     // The head's last line and the tail's first line may be cut: they fail
     // to parse and are skipped.
     for record in records(&head).chain(records(&tail)) {
@@ -260,6 +401,19 @@ pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
             Some("derived-from") => {
                 if parent.is_none() {
                     parent = derived_from(&record);
+                }
+            }
+            Some("bridge-session") => {
+                let text = |key: &str| record.get(key).and_then(Value::as_str).map(String::from);
+                if let (Some(account_id), Some(organization_id)) =
+                    (text("ownerAccountUuid"), text("ownerOrganizationUuid"))
+                {
+                    account = Some(Account {
+                        account_id,
+                        organization_id,
+                        organization: None,
+                        known_from: KnownFrom::RemoteControl,
+                    });
                 }
             }
             Some(kind @ ("user" | "assistant")) => {
@@ -299,6 +453,7 @@ pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
         size,
         parent,
         profile: None,
+        account,
     }))
 }
 
@@ -785,12 +940,90 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "p", "s1.jsonl", SESSION);
         let claude = Claude {
-            root: dir.path().to_path_buf(),
             profile: Some("~/.claude-sb".into()),
+            ..Claude::new(dir.path().to_path_buf())
         };
         let found = claude.scan().unwrap();
         assert_eq!(found[0].profile.as_deref(), Some("~/.claude-sb"));
         assert!(crate::sessions::matches(&found[0], "login sb"));
+    }
+
+    #[test]
+    fn a_sessions_account_comes_from_the_desktop_app_then_the_transcript_then_the_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".claude");
+        write(&root, "p", "desk.jsonl", SESSION);
+        let bridge = r#"{"type":"bridge-session","ownerAccountUuid":"acct-2","ownerOrganizationUuid":"org-2"}"#;
+        write(
+            &root,
+            "p",
+            "remote.jsonl",
+            &format!("{SESSION}\n{bridge}\n"),
+        );
+        write(&root, "p", "cli.jsonl", SESSION);
+        // The desktop app's record of one session.
+        let records = home.join("app").join("acct-1").join("org-1");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(
+            records.join("local_1.json"),
+            r#"{"sessionId":"local_1","cliSessionId":"desk"}"#,
+        )
+        .unwrap();
+        // The profile is signed in to a third account now.
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-3","organizationUuid":"org-3","organizationName":"Acme"}}"#,
+        )
+        .unwrap();
+        let signed_in = sign_in(&config_file(home, &root));
+        let claude = Claude {
+            accounts: Arc::new(Accounts {
+                desktop: desktop_records(&home.join("app")),
+                names: names(signed_in.iter().chain([&Account {
+                    account_id: "acct-1".into(),
+                    organization_id: "org-1".into(),
+                    organization: Some("Studio".into()),
+                    known_from: KnownFrom::SignedInNow,
+                }])),
+            }),
+            signed_in,
+            ..Claude::new(root)
+        };
+        let found = claude.scan().unwrap();
+        let account = |id: &str| {
+            let a = found
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .account
+                .clone()
+                .unwrap();
+            (a.label(), a.account_id, a.known_from)
+        };
+        assert_eq!(
+            account("desk"),
+            ("Studio".into(), "acct-1".into(), KnownFrom::DesktopApp)
+        );
+        // No name for org-2: its id stands in.
+        assert_eq!(
+            account("remote"),
+            ("org".into(), "acct-2".into(), KnownFrom::RemoteControl)
+        );
+        assert_eq!(
+            account("cli"),
+            ("Acme".into(), "acct-3".into(), KnownFrom::SignedInNow)
+        );
+        let desk = found.iter().find(|s| s.id == "desk").unwrap();
+        assert_eq!(
+            crate::sessions::matches(desk, "studio"),
+            crate::sessions::SHOW_ACCOUNTS
+        );
+        let cli = found.iter().find(|s| s.id == "cli").unwrap();
+        assert!(
+            !crate::sessions::matches(cli, "acme"),
+            "a guess is not searched"
+        );
     }
 
     #[test]

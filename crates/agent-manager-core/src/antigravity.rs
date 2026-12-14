@@ -182,6 +182,7 @@ fn scan_conversation(
         size,
         parent,
         profile: None,
+        account: None,
     })
 }
 

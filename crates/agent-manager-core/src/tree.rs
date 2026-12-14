@@ -546,6 +546,7 @@ mod tests {
             size: 0,
             parent: parent.map(|(p, k)| (p.to_string(), k)),
             profile: None,
+            account: None,
         }
     }
 

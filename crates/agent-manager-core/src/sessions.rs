@@ -87,6 +87,56 @@ pub struct SessionInfo {
     /// `~/.claude-<name>`, or another folder `CLAUDE_CONFIG_DIR` names.
     /// `None` for `~/.claude` and for other agents.
     pub profile: Option<String>,
+    /// The Claude account and organization a Claude Code session ran as,
+    /// when it can be worked out. `None` for other agents.
+    pub account: Option<Account>,
+}
+
+/// Whether Claude Code sessions show the account they ran as. Off for now:
+/// the tags did not look right. While off, the scan does not look for
+/// accounts and search does not match them.
+pub const SHOW_ACCOUNTS: bool = false;
+
+/// A Claude account and organization, and how a session is tied to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub account_id: String,
+    pub organization_id: String,
+    /// The organization's name, when a profile's sign-in names it.
+    pub organization: Option<String>,
+    pub known_from: KnownFrom,
+}
+
+/// How a session's account is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownFrom {
+    /// The Claude desktop app files its record of the session under it.
+    DesktopApp,
+    /// The transcript names it, as sessions with Remote Control on do.
+    RemoteControl,
+    /// Not known: this is only who the session's profile is signed in to
+    /// now.
+    SignedInNow,
+}
+
+impl Account {
+    /// The organization's name, or the start of its id.
+    pub fn label(&self) -> String {
+        self.organization
+            .clone()
+            .unwrap_or_else(|| short_id(&self.organization_id))
+    }
+
+    /// Whether the session is known to have run as this account, not only
+    /// guessed from who is signed in now.
+    pub fn is_known(&self) -> bool {
+        self.known_from != KnownFrom::SignedInNow
+    }
+}
+
+/// The first part of a UUID, enough to tell accounts apart.
+pub fn short_id(id: &str) -> String {
+    id.split('-').next().unwrap_or(id).to_string()
 }
 
 impl SessionInfo {
@@ -316,12 +366,17 @@ pub fn files(session: &SessionInfo) -> Vec<PathBuf> {
 /// profile's, in any case.
 pub fn matches(session: &SessionInfo, query: &str) -> bool {
     let haystack = format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
         session.title,
         session.project,
         session.agent.label(),
         session.child_kind().map_or("", ChildKind::label),
-        session.profile.as_deref().unwrap_or("")
+        session.profile.as_deref().unwrap_or(""),
+        session
+            .account
+            .as_ref()
+            .filter(|a| SHOW_ACCOUNTS && a.is_known())
+            .map_or(String::new(), Account::label)
     )
     .to_lowercase();
     query
@@ -460,6 +515,7 @@ mod tests {
             size: 0,
             parent: parent.map(|k| ("p".to_string(), k)),
             profile: None,
+            account: None,
         }
     }
 
@@ -538,6 +594,7 @@ mod tests {
             size: 0,
             parent: None,
             profile: None,
+            account: None,
         };
         assert!(matches(&session, ""));
         assert!(matches(&session, "LOGIN grit"));
