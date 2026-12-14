@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.10 (2026-12-14)
 
 - While skills are checked for updates, a spinner turns next to "checking for updates…" and on each skill being checked.
 
