@@ -6,7 +6,7 @@ The release workflow fails if the section is missing.
 ## 0.3.6 (2026-12-14)
 
 - Markdown files have a Preview / Raw switch and a token count. In Raw you can edit a file and save it.
-- Skills show their header tokens (name and description) on each skill, each skills folder and the Skills title, counted with o200k_base.
+- Skills show their header tokens (name and description, which every session loads) and body tokens (the rest of SKILL.md, loaded when the skill is used) in columns beside each skill. The Skills title shows the totals. Tokens are counted with o200k_base.
 - A folder's panel has Copy path and Show in Explorer (Show in Finder on a Mac) buttons. Show in Explorer is off when the folder is gone.
 - A Shared setup row at the top of the tree, when you keep one set of instructions and skills for every agent in `~/.agents`. Its panel shows whether each agent's link to `AGENTS.md` and to the shared skills is in place, where each shared skill came from, each Claude Code profile, `LOCAL.md`, and whether the folder's git repo is in step with its remote. Run setup runs the setup's own script, which puts broken links back.
 - An agent's panel shows where an instruction file, a skills folder or a skill points when it is a link, and says when the file is the shared one.

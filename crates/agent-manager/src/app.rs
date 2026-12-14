@@ -1515,7 +1515,7 @@ impl MainView {
                             path: &note.path,
                             text,
                             link: note.link.as_deref(),
-                            header_tokens: None,
+                            tokens: None,
                         },
                         shared,
                         cx,
@@ -1938,10 +1938,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Div {
         let NoteFile {
-            path,
-            link,
-            header_tokens,
-            ..
+            path, link, tokens, ..
         } = file;
         let open = self.panel_open.contains(&key);
         let edited = self.is_edited(path, cx);
@@ -1981,34 +1978,38 @@ impl MainView {
                                     .child(n.to_string()),
                             )
                         })
-                        .child(div().text_sm().truncate().child(name.to_string()))
-                        .when(edited, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(theme.warning),
-                            )
-                        })
-                        .when_some(header_tokens, |d, n| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{} header tokens", tokens::format(n))),
-                            )
-                        })
-                        .when_some(link, |d, to| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("→ {}", to.display())),
-                            )
-                        })
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .when(tokens.is_some(), |d| d.max_w(upx(SKILL_ROW)))
+                                .child(div().min_w_0().text_sm().truncate().child(name.to_string()))
+                                .when(edited, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(theme.warning),
+                                    )
+                                })
+                                .when_some(link, |d, to| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("→ {}", to.display())),
+                                    )
+                                })
+                                .when_some(tokens, |d, (header, body)| {
+                                    d.child(div().flex_1())
+                                        .child(token_column(tokens::format(header), muted))
+                                        .child(token_column(tokens::format(body), muted))
+                                }),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.panel_focus, cx);
                             this.toggle_opened(&key, cx)
@@ -2030,13 +2031,15 @@ impl MainView {
         let key = format!("{key}/skills");
         let total = agent_info::skill_count(dirs);
         let muted = cx.theme().muted_foreground;
+        let (header, body_tokens) = agent_info::skill_tokens(dirs);
         let title = title_row(
             "Skills",
             [
                 badge(total.to_string(), muted),
                 div().text_xs().text_color(muted).child(format!(
-                    "{} header tokens",
-                    tokens::format(agent_info::header_tokens(dirs))
+                    "{} header · {} body tokens",
+                    tokens::format(header),
+                    tokens::format(body_tokens)
                 )),
             ],
         );
@@ -2084,8 +2087,6 @@ impl MainView {
                 SkillSource::Plugin(name) => label.push_str(&format!(" · plugin {name}")),
                 SkillSource::App => label.push_str(" · the Claude app's, for its sessions"),
             }
-            let headers: usize = dir.skills.iter().map(|s| s.header_tokens).sum();
-            label.push_str(&format!(" · {} header tokens", tokens::format(headers)));
             body.add(
                 h_flex()
                     .pl_6()
@@ -2107,6 +2108,29 @@ impl MainView {
                         true,
                     )),
             );
+            body.add(
+                h_flex()
+                    .pl_5()
+                    .px_1()
+                    .gap_1()
+                    .child(div().invisible().child(chevron(false, muted)))
+                    .child(div().flex_none().min_w(upx(36.)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(upx(SKILL_ROW))
+                            .gap_1()
+                            .child(div().flex_1())
+                            .child(column_name(
+                                format!("header-{d}"),
+                                "header",
+                                HEADER_TIP,
+                                muted,
+                            ))
+                            .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted)),
+                    ),
+            );
             for skill in dir.skills.iter().take(MAX_LISTED) {
                 number += 1;
                 let item = format!("{key}/{}", skill.path.display());
@@ -2118,7 +2142,7 @@ impl MainView {
                         path: &skill.path,
                         text: &skill.text,
                         link: skill.link.as_deref(),
-                        header_tokens: Some(skill.header_tokens),
+                        tokens: Some((skill.header_tokens, skill.body_tokens)),
                     },
                     cx,
                 );
@@ -2651,8 +2675,9 @@ struct NoteFile<'a> {
     path: &'a Path,
     text: &'a str,
     link: Option<&'a Path>,
-    /// A skill's header tokens, shown beside its name.
-    header_tokens: Option<usize>,
+    /// A skill's header and body tokens, shown in columns at the right of
+    /// its row.
+    tokens: Option<(usize, usize)>,
 }
 
 impl<'a> NoteFile<'a> {
@@ -2661,7 +2686,7 @@ impl<'a> NoteFile<'a> {
             path,
             text,
             link: None,
-            header_tokens: None,
+            tokens: None,
         }
     }
 }
@@ -2774,6 +2799,37 @@ fn title_row(text: &str, badges: impl IntoIterator<Item = Div>) -> Div {
 }
 
 /// A button that shows a file in the file manager, or opens a folder.
+/// How wide a skill's name and its token columns are at most, so the
+/// counts stay near the name on a wide panel.
+const SKILL_ROW: f32 = 520.;
+
+/// What the skill columns count, said when the pointer is on their names.
+const HEADER_TIP: &str =
+    "Header tokens: the skill's name and description, which every session loads";
+const BODY_TIP: &str =
+    "Body tokens: the rest of SKILL.md after its front matter, loaded when the skill is used";
+
+/// A right-aligned column of a skill's row, the same width in every row so
+/// the counts line up.
+fn token_column(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .w(upx(64.))
+        .text_right()
+        .text_xs()
+        .text_color(color)
+        .child(text.into())
+}
+
+/// A column's name over the skill counts, with a tooltip saying what it counts.
+fn column_name(id: String, name: &'static str, tip: &'static str, color: Hsla) -> Stateful<Div> {
+    token_column(name, color)
+        .id(SharedString::from(id))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+        })
+}
+
 fn reveal_button(id: SharedString, path: PathBuf, open: bool) -> Button {
     Button::new(id)
         .icon(IconName::FolderOpen)

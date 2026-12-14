@@ -62,9 +62,13 @@ pub struct Skill {
     pub text: String,
     /// Where the skill's folder points, when it is a link.
     pub link: Option<PathBuf>,
-    /// About how many tokens its name and description take: the part
-    /// every session loads.
+    /// The tokens its name and description take: the part every session
+    /// loads.
     pub header_tokens: usize,
+    /// The tokens the rest of `SKILL.md` takes after its front matter: the
+    /// part loaded when the skill is used. Counted over the whole file,
+    /// not the cut `text`.
+    pub body_tokens: usize,
 }
 
 /// A folder an agent loads skills from, and the skills in it.
@@ -112,12 +116,13 @@ pub struct MemoryFile {
     pub text: String,
 }
 
-/// About how many tokens the headers of all the skills in the folders take.
-pub fn header_tokens(dirs: &[SkillDir]) -> usize {
+/// The header and body tokens of all the skills in the folders, added up.
+pub fn skill_tokens(dirs: &[SkillDir]) -> (usize, usize) {
     dirs.iter()
         .flat_map(|d| &d.skills)
-        .map(|s| s.header_tokens)
-        .sum()
+        .fold((0, 0), |(header, body), s| {
+            (header + s.header_tokens, body + s.body_tokens)
+        })
 }
 
 /// How many skills the folders hold together.
@@ -673,22 +678,24 @@ pub fn parse_version(text: &str) -> Option<String> {
 }
 
 fn note(path: &Path) -> Note {
-    let text = std::fs::read_to_string(follow(path)).ok().map(|mut text| {
-        if text.len() > MAX_TEXT {
-            let mut end = MAX_TEXT;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-            text.push_str("\n…");
-        }
-        text
-    });
     Note {
         path: path.to_path_buf(),
-        text,
+        text: std::fs::read_to_string(follow(path)).ok().map(cut),
         link: link_target(path),
     }
+}
+
+/// The text, cut at a length that is plenty to read.
+fn cut(mut text: String) -> String {
+    if text.len() > MAX_TEXT {
+        let mut end = MAX_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n…");
+    }
+    text
 }
 
 /// A Claude Code instruction file and the files it imports with
@@ -737,7 +744,7 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
     let link = link_target(dir);
     let real = follow(dir);
     let file = real.join("SKILL.md");
-    if let Some(text) = note(&file).text {
+    if let Ok(text) = std::fs::read_to_string(&file) {
         let (name, description) = front_matter(&text);
         let folder = dir
             .file_name()
@@ -747,10 +754,11 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
         let description = description.unwrap_or_default();
         found.push(Skill {
             header_tokens: crate::tokens::header(&name, &description),
+            body_tokens: crate::tokens::count(body(&text)),
             name,
             description,
             path: file,
-            text,
+            text: cut(text),
             link,
         });
         return;
@@ -1086,6 +1094,26 @@ mod tests {
         assert_eq!(description.as_deref(), Some("first line second line"));
 
         assert_eq!(front_matter("no front matter"), (None, None));
+    }
+
+    #[test]
+    fn a_skill_counts_its_header_and_its_whole_body() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("big");
+        let body = "Do the thing well. ".repeat(MAX_TEXT / 8);
+        write(
+            &dir.join("SKILL.md"),
+            &format!("---\nname: big\ndescription: A big skill\nlicense: MIT\n---\n{body}"),
+        );
+        let mut found = Vec::new();
+        find_skills(&dir, 0, &mut found);
+        let skill = &found[0];
+        assert_eq!(
+            skill.header_tokens,
+            crate::tokens::header("big", "A big skill")
+        );
+        assert_eq!(skill.body_tokens, crate::tokens::count(&body));
+        assert!(skill.text.len() < body.len());
     }
 
     #[test]
