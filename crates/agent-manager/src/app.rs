@@ -2108,28 +2108,31 @@ impl MainView {
                         true,
                     )),
             );
+            // Laid out like a skill's row (its indent, then the row's own
+            // padding) so the names sit over the counts.
             body.add(
-                h_flex()
-                    .pl_5()
-                    .px_1()
-                    .gap_1()
-                    .child(div().invisible().child(chevron(false, muted)))
-                    .child(div().flex_none().min_w(upx(36.)))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(upx(SKILL_ROW))
-                            .gap_1()
-                            .child(div().flex_1())
-                            .child(column_name(
-                                format!("header-{d}"),
-                                "header",
-                                HEADER_TIP,
-                                muted,
-                            ))
-                            .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted)),
-                    ),
+                div().pl_5().child(
+                    h_flex()
+                        .px_1()
+                        .gap_1()
+                        .child(div().invisible().child(chevron(false, muted)))
+                        .child(div().flex_none().min_w(upx(36.)))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .max_w(upx(SKILL_ROW))
+                                .gap_1()
+                                .child(div().flex_1())
+                                .child(column_name(
+                                    format!("header-{d}"),
+                                    "header",
+                                    HEADER_TIP,
+                                    muted,
+                                ))
+                                .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted)),
+                        ),
+                ),
             );
             for skill in dir.skills.iter().take(MAX_LISTED) {
                 number += 1;
