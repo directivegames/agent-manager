@@ -96,6 +96,8 @@ gpui_kit::assets::icon_assets!(
     [
         ClockArrowDown,
         ClockArrowUp,
+        Copy,
+        CopyCheck,
         CornerDownRight,
         GitBranch,
         GitFork,

@@ -33,6 +33,9 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
+# Counts tokens in skills and instructions with o200k_base, as the Genesys
+# skill-check does. Its word list adds about 3.6 MB to the binary.
+tiktoken-rs = "0.12.1"
 # Already in the app through dg-update: asks npm for an agent's newest version.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls", "platform-verifier"] }
 winresource = { version = "0.1.34", default-features = false }

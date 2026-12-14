@@ -22,6 +22,7 @@ use agent_manager_core::sessions::{
 };
 use agent_manager_core::settings::Settings;
 use agent_manager_core::shared;
+use agent_manager_core::tokens;
 use agent_manager_core::trash;
 use agent_manager_core::tree::{self, Move, NodeId, Row, RowKind, Tree};
 use agent_manager_core::usage::{self, Usage};
@@ -44,7 +45,9 @@ use gpui_kit::*;
 
 use crate::confirm::{Question, confirm};
 
+mod markdown;
 mod shared_panel;
+use markdown::RawFile;
 use shared_panel::SharedPanel;
 
 /// Height of one row in the session tree.
@@ -67,6 +70,8 @@ const LINE: f32 = 48.;
 const MAX_LISTED: usize = 200;
 /// How often the open session's file is checked for changes.
 const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// How long Copy path says it copied.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 /// The menu item that shows a file or folder in the system's file manager.
 const REVEAL: &str = if cfg!(target_os = "macos") {
     "Show in Finder"
@@ -153,6 +158,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("/", FocusSearch, panel),
         KeyBinding::new(find, FocusSearch, None),
     ]);
+    markdown::bind_raw_keys(cx);
 }
 
 pub struct MainView {
@@ -231,6 +237,14 @@ pub struct MainView {
     /// The shared agent setup in `~/.agents`, read at the start and each
     /// time its row is selected.
     shared: SharedPanel,
+    /// The folder path just copied, while its button says so, and the
+    /// timer that puts the button back.
+    copied: Option<(String, Task<()>)>,
+    /// Markdown files shown raw, or edited and not saved, by path.
+    raw: HashMap<PathBuf, RawFile>,
+    /// Token counts of the texts the panels show, by a hash of the text.
+    /// None while one is worked out.
+    token_counts: RefCell<HashMap<u64, Option<usize>>>,
     agent_scroll: ScrollHandle,
 }
 
@@ -316,6 +330,9 @@ impl MainView {
             agents: HashMap::new(),
             projects: HashMap::new(),
             shared: SharedPanel::default(),
+            copied: None,
+            raw: HashMap::new(),
+            token_counts: RefCell::default(),
             agent_scroll: ScrollHandle::new(),
         };
         this._watch_task = this.watch(cx);
@@ -1438,6 +1455,20 @@ impl MainView {
             if info.instructions.iter().any(is_shared) {
                 badges.push(badge("shared", success));
             }
+            let counts: Option<usize> = info
+                .instructions
+                .iter()
+                .filter_map(|n| n.text.as_deref())
+                .map(|text| self.token_count(text, cx))
+                .sum();
+            if let Some(n) = counts {
+                badges.push(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} tokens", tokens::format(n))),
+                );
+            }
             let button = info
                 .instructions
                 .first()
@@ -1452,7 +1483,8 @@ impl MainView {
                 cx,
             );
             body.add_item(section.clone(), None, true, head);
-            let theme = cx.theme();
+            // A copy, so the files below can borrow `cx` again.
+            let theme = cx.theme().clone();
             if let Some(why) = info.elsewhere {
                 body.add(div().pl_6().text_sm().text_color(muted).child(why));
             }
@@ -1474,29 +1506,22 @@ impl MainView {
                     continue;
                 }
                 let key = format!("{}/note/{}", agent.label(), note.path.display());
+                let shared = is_shared(note);
                 let text = match &note.text {
                     None => div().text_sm().text_color(muted).child("(not there)"),
-                    Some(text) if text.trim().is_empty() => {
-                        div().text_sm().text_color(muted).child("(empty)")
-                    }
-                    Some(text) => div()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_sm()
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("instructions-{i}")),
-                                // Without front matter, such as the header
-                                // Cursor needs on the shared file.
-                                agent_info::body(text).trim().to_string(),
-                            )
-                            .selectable(true),
-                        ),
+                    Some(text) => self.markdown_view(
+                        &key,
+                        NoteFile {
+                            path: &note.path,
+                            text,
+                            link: note.link.as_deref(),
+                            header_tokens: None,
+                        },
+                        shared,
+                        cx,
+                    ),
                 };
                 let lit = self.cursor_frame(&key, cx);
-                let shared = is_shared(note);
                 let row = div()
                     .w_full()
                     .min_w_0()
@@ -1617,6 +1642,12 @@ impl MainView {
             }
         }
         let folder = path.to_string();
+        // Sessions with no folder recorded sit under a name, not a path.
+        let has_path = Path::new(path).is_absolute();
+        // Until the folder is read, take it to be there.
+        let found = project.is_none_or(|p| p.found);
+        let copied = self.copied.as_ref().is_some_and(|(p, _)| p == path);
+        let (to_copy, to_open) = (path.to_string(), PathBuf::from(path));
         let header = v_flex()
             .px_4()
             .py_3()
@@ -1633,6 +1664,37 @@ impl MainView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.to_string()),
                     )
+                    .when(has_path, |row| {
+                        row.child(
+                            Button::new("copy-folder-path")
+                                .icon(if copied {
+                                    IconName::CopyCheck
+                                } else {
+                                    IconName::Copy
+                                })
+                                .label(if copied { "Copied" } else { "Copy path" })
+                                .ghost()
+                                .small()
+                                .tooltip(format!("Copies {path}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_path(to_copy.clone(), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("open-folder")
+                                .icon(IconName::FolderOpen)
+                                .label(REVEAL)
+                                .ghost()
+                                .small()
+                                .disabled(!found)
+                                .tooltip(if found {
+                                    format!("Opens {path}")
+                                } else {
+                                    "The folder is not there any more".into()
+                                })
+                                .on_click(move |_, _, cx| cx.open_with_system(&to_open)),
+                        )
+                    })
                     .child(
                         Button::new("read-project")
                             .icon(IconName::RefreshCw)
@@ -1652,6 +1714,21 @@ impl MainView {
                 plural(sessions, "session")
             )));
         self.panel_frame("project-info", header, body, cx)
+    }
+
+    /// Puts a folder's path on the clipboard, and says so on its button
+    /// for a moment.
+    fn copy_path(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((path, reset));
+        cx.notify();
     }
 
     /// The agent or project panel around its header and body: it takes the
@@ -1860,27 +1937,26 @@ impl MainView {
         file: NoteFile,
         cx: &mut Context<Self>,
     ) -> Div {
-        let NoteFile { path, text, link } = file;
+        let NoteFile {
+            path,
+            link,
+            header_tokens,
+            ..
+        } = file;
         let open = self.panel_open.contains(&key);
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let edited = self.is_edited(path, cx);
         let preview = open.then(|| {
-            let body = agent_info::body(text).trim();
-            let body = if body.is_empty() { "(empty)" } else { body };
             div()
                 .ml_5()
                 .mt_1()
                 .mb_2()
-                .p_3()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .text_sm()
-                .child(
-                    TextView::markdown(SharedString::from(format!("md-{key}")), body.to_string())
-                        .selectable(true),
-                )
+                .pl_3()
+                .border_l_2()
+                .border_color(cx.theme().border)
+                .child(self.markdown_view(&key, file, false, cx))
         });
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
         let lit = self.cursor_frame(&key, cx);
         div().w_full().min_w_0().child(
             reveal_menu(format!("row-{key}").into(), path.to_path_buf())
@@ -1906,6 +1982,24 @@ impl MainView {
                             )
                         })
                         .child(div().text_sm().truncate().child(name.to_string()))
+                        .when(edited, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(theme.warning),
+                            )
+                        })
+                        .when_some(header_tokens, |d, n| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{} header tokens", tokens::format(n))),
+                            )
+                        })
                         .when_some(link, |d, to| {
                             d.child(
                                 div()
@@ -1936,7 +2030,16 @@ impl MainView {
         let key = format!("{key}/skills");
         let total = agent_info::skill_count(dirs);
         let muted = cx.theme().muted_foreground;
-        let title = title_row("Skills", [badge(total.to_string(), muted)]);
+        let title = title_row(
+            "Skills",
+            [
+                badge(total.to_string(), muted),
+                div().text_xs().text_color(muted).child(format!(
+                    "{} header tokens",
+                    tokens::format(agent_info::header_tokens(dirs))
+                )),
+            ],
+        );
         let head = self.section_head(key.clone(), title, None, !body.is_empty(), cx);
         body.add_item(key.clone(), None, true, head);
         if !self.panel_open.contains(&key) {
@@ -1981,6 +2084,8 @@ impl MainView {
                 SkillSource::Plugin(name) => label.push_str(&format!(" · plugin {name}")),
                 SkillSource::App => label.push_str(" · the Claude app's, for its sessions"),
             }
+            let headers: usize = dir.skills.iter().map(|s| s.header_tokens).sum();
+            label.push_str(&format!(" · {} header tokens", tokens::format(headers)));
             body.add(
                 h_flex()
                     .pl_6()
@@ -2013,6 +2118,7 @@ impl MainView {
                         path: &skill.path,
                         text: &skill.text,
                         link: skill.link.as_deref(),
+                        header_tokens: Some(skill.header_tokens),
                     },
                     cx,
                 );
@@ -2545,6 +2651,8 @@ struct NoteFile<'a> {
     path: &'a Path,
     text: &'a str,
     link: Option<&'a Path>,
+    /// A skill's header tokens, shown beside its name.
+    header_tokens: Option<usize>,
 }
 
 impl<'a> NoteFile<'a> {
@@ -2553,6 +2661,7 @@ impl<'a> NoteFile<'a> {
             path,
             text,
             link: None,
+            header_tokens: None,
         }
     }
 }

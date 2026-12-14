@@ -62,6 +62,9 @@ pub struct Skill {
     pub text: String,
     /// Where the skill's folder points, when it is a link.
     pub link: Option<PathBuf>,
+    /// About how many tokens its name and description take: the part
+    /// every session loads.
+    pub header_tokens: usize,
 }
 
 /// A folder an agent loads skills from, and the skills in it.
@@ -107,6 +110,14 @@ pub struct MemoryFile {
     pub description: String,
     pub path: PathBuf,
     pub text: String,
+}
+
+/// About how many tokens the headers of all the skills in the folders take.
+pub fn header_tokens(dirs: &[SkillDir]) -> usize {
+    dirs.iter()
+        .flat_map(|d| &d.skills)
+        .map(|s| s.header_tokens)
+        .sum()
 }
 
 /// How many skills the folders hold together.
@@ -223,6 +234,9 @@ pub struct Project {
     pub skills: Vec<SkillDir>,
     /// The project's memory, for agents that keep memory per project.
     pub memory: Option<Memory>,
+    /// Whether the folder is still there, so the panel can say so without
+    /// looking at the disk itself.
+    pub found: bool,
 }
 
 /// Reads a project's skills, and its memory files from `memory_dir` (for
@@ -243,6 +257,7 @@ pub fn read_project(agent: AgentKind, folder: &Path, memory_dir: Option<&Path>) 
         AgentKind::Antigravity => antigravity_project_skills(folder),
     };
     Project {
+        found: folder.is_dir(),
         skills: skill_dirs(dirs),
         memory: match (agent, memory_dir) {
             (AgentKind::Claude, Some(dir)) => memory(memory_files(dir, 0), dir),
@@ -728,9 +743,12 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let name = name.unwrap_or(folder);
+        let description = description.unwrap_or_default();
         found.push(Skill {
-            name: name.unwrap_or(folder),
-            description: description.unwrap_or_default(),
+            header_tokens: crate::tokens::header(&name, &description),
+            name,
+            description,
             path: file,
             text,
             link,
@@ -1295,6 +1313,16 @@ mod tests {
 
         let missing = read_project(AgentKind::Claude, &root.path().join("none"), None);
         assert_eq!(missing.skills[0].error, None);
+    }
+
+    #[test]
+    fn a_project_says_whether_its_folder_is_still_there() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(read_project(AgentKind::Claude, root.path(), None).found);
+        let gone = root.path().join("gone");
+        assert!(!read_project(AgentKind::Claude, &gone, None).found);
+        let no_folder = Path::new("No folder recorded");
+        assert!(!read_project(AgentKind::Antigravity, no_folder, None).found);
     }
 
     #[test]
