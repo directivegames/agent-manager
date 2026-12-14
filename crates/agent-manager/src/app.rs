@@ -1336,9 +1336,11 @@ impl MainView {
         let view = cx.entity().downgrade();
         let row = self.rows[ix].clone();
         let session = match &row.kind {
-            RowKind::Session { index, .. } => Some(self.sessions[*index].path.clone()),
+            RowKind::Session { index, .. } => Some(&self.sessions[*index]),
             _ => None,
         };
+        let resume = session.cloned();
+        let session = session.map(|s| s.path.clone());
         let folder = match &row.kind {
             RowKind::Folder { path, .. } => Some(PathBuf::from(path)).filter(|p| p.is_dir()),
             RowKind::Shared => self.shared.setup.as_ref().map(|s| s.root.clone()),
@@ -1355,6 +1357,13 @@ impl MainView {
                 menu = menu.item(
                     PopupMenuItem::new(REVEAL).on_click(move |_, _, cx| cx.reveal_path(&file)),
                 );
+                if let Some(info) = resume.clone() {
+                    menu = menu.item(PopupMenuItem::new("Copy resume prompt").on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(info.resume_prompt()))
+                        },
+                    ));
+                }
                 let count = view
                     .upgrade()
                     .map(|v| v.read(cx).delete_targets().len())

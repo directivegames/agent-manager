@@ -93,6 +93,67 @@ impl SessionInfo {
     pub fn child_kind(&self) -> Option<ChildKind> {
         self.parent.as_ref().map(|(_, kind)| *kind)
     }
+
+    /// A prompt to give a new session, of any agent, so it carries on from
+    /// this one: where the transcript is and how to read it, and what to
+    /// do with it. For a session the agent cannot open again itself, such
+    /// as one from another account. It reads nothing from the disk.
+    pub fn resume_prompt(&self) -> String {
+        let path = self.path.display();
+        // Transcripts are files with an extension; an Antigravity app
+        // conversation is its `brain/<id>` folder.
+        let folder_only = self.path.extension().is_none();
+        let file = match self.path.extension().and_then(|e| e.to_str()) {
+            None => format!(
+                "What can be read of it is in the folder {path}: the notes it wrote, such as task.md and walkthrough.md. The conversation itself is kept encrypted."
+            ),
+            Some("zst") => format!(
+                "Its transcript is {path}: JSON Lines compressed with zstd, one record per line, {}. Decompress it to read it.",
+                size(self.size)
+            ),
+            Some("json") => format!(
+                "Its transcript is {path}: one JSON document, {}.",
+                size(self.size)
+            ),
+            _ => format!(
+                "Its transcript is {path}: JSON Lines, one record per line, {}.",
+                size(self.size)
+            ),
+        };
+        let long = if self.size > LONG && !folder_only {
+            " It is long: read it in parts, starting from the end."
+        } else {
+            ""
+        };
+        // Sessions with no folder recorded sit under a name, not a path.
+        let folder = if Path::new(&self.project).is_absolute() {
+            format!(" and worked in {}", self.project)
+        } else {
+            String::new()
+        };
+        format!(
+            "Pick up where an earlier {agent} session left off.\n\n\
+             {file}{long}\n\
+             It was titled \"{title}\"{folder}.\n\n\
+             From it, work out what I asked for, what was done and decided, and what is still open. \
+             Then tell me in a few lines where things stand, and wait for me before you change anything.\n",
+            agent = self.agent.label(),
+            title = self.title,
+        )
+    }
+}
+
+/// Above this size a transcript is best read in parts.
+const LONG: u64 = 256 * 1024;
+
+/// A file's size, as `12 KB` or `3.4 MB`.
+fn size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    match bytes {
+        b if b < KB => format!("{b} bytes"),
+        b if b < KB * KB => format!("{} KB", b.div_ceil(KB)),
+        b => format!("{:.1} MB", b as f64 / (KB * KB) as f64),
+    }
 }
 
 /// Who wrote a part of the transcript.
@@ -345,6 +406,48 @@ pub fn cut(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_resume_prompt_says_where_the_transcript_is_and_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let mut s = session(AgentKind::Claude, "a", path.to_str().unwrap(), None);
+        s.title = "Fix the build".into();
+        s.project = dir.path().display().to_string();
+        s.size = 3 * 1024;
+        let prompt = s.resume_prompt();
+        assert!(prompt.starts_with("Pick up where an earlier Claude Code session left off."));
+        assert!(prompt.contains(&format!(
+            "Its transcript is {}: JSON Lines, one record per line, 3 KB.",
+            path.display()
+        )));
+        assert!(prompt.contains(&format!(
+            "It was titled \"Fix the build\" and worked in {}.",
+            dir.path().display()
+        )));
+        assert!(prompt.contains("wait for me before you change anything"));
+        assert!(!prompt.contains("read it in parts"));
+    }
+
+    #[test]
+    fn a_resume_prompt_says_how_to_read_each_kind_of_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = |name: &str, size: u64| {
+            let mut s = session(AgentKind::Codex, "a", "", None);
+            s.path = dir.path().join(name);
+            s.project = "No folder recorded".into();
+            s.size = size;
+            s.resume_prompt()
+        };
+        let big = prompt("a.jsonl.zst", 3 * 1024 * 1024);
+        assert!(big.contains("compressed with zstd") && big.contains("3.0 MB"));
+        assert!(big.contains("read it in parts, starting from the end"));
+        assert!(prompt("a.json", 10).contains("one JSON document, 10 bytes"));
+        // No folder recorded: the prompt names none.
+        assert!(prompt("a.json", 10).contains("It was titled \"\".\n"));
+        let notes = prompt("brain", LONG + 1);
+        assert!(notes.contains("the notes it wrote") && !notes.contains("read it in parts"));
+    }
 
     fn session(agent: AgentKind, id: &str, path: &str, parent: Option<ChildKind>) -> SessionInfo {
         SessionInfo {

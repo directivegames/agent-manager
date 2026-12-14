@@ -8,6 +8,7 @@ The release workflow fails if the section is missing.
 - Sessions from every Claude Code profile are listed: `~/.claude`, each `~/.claude-<name>`, and `CLAUDE_CONFIG_DIR`. With more than one profile, each has a level of its own under Claude Code, above its folders.
 - A project's skills show again when its skills folder is a link, such as `.claude/skills` pointing to `.agents/skills`. On Windows the installed app found none there.
 - The shared setup's skills are listed as an agent's are: numbered, opening to show each SKILL.md, with their tokens, where each came from, and Update buttons.
+- Right-click a session and choose Copy resume prompt to carry it on in a new session of any agent: the prompt points the agent at the transcript.
 - Skill lists' column names line up with the counts, and the token columns sit at the same place in every folder, whether or not it shows where skills came from.
 
 ## 0.3.7 (2026-12-14)

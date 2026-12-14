@@ -31,6 +31,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 - A project's own setup when you pick a folder: the memory notes the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder, links to other folders included; for Antigravity, also `.agent`, `_agents` and `_agent`, in the folder and the folders above it up to the repository's root). They are read again each time you pick the folder. Copy path puts the folder's path on the clipboard, and Show in Explorer (Show in Finder on a Mac) opens it.
 - Skills and memory start folded: click a section to open it, and a skill or memory note to see it as Markdown. Show in Explorer (Show in Finder on a Mac) opens each skills folder and the memory folder.
 - Right-click a folder or a session to show it in Explorer (Finder on macOS), or a session to delete it.
+- Right-click a session and choose **Copy resume prompt** to carry it on in a new session of any agent, such as one you can't open from where you are now (a Claude desktop session from your other account). The prompt says where the transcript is and asks the agent to read it, tell you where things stand, and wait for you.
 
 ## Keys
 
