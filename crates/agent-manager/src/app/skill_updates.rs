@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use agent_manager_core::skill_updates::{self as updates, Check, Lock};
+use gpui_kit::component::spinner::Spinner;
 
 use super::*;
 
@@ -203,9 +204,15 @@ impl MainView {
             Some(CheckState::Done(check)) => Some(check),
             _ => None,
         };
+        let checking = matches!(entry.map(|e| &e.state), None | Some(CheckState::Checking));
         let updating = entry.is_some_and(|e| e.updating.contains(name));
         let edited = check.is_some_and(|c| c.edited.contains(name));
         let (mark, color, tip) = match check {
+            None if checking => (
+                "",
+                muted,
+                format!("Installed from {source}. Checking for an update…"),
+            ),
             None => ("·", muted, format!("Installed from {source}")),
             Some(c) if c.failed.contains(source) => (
                 "·",
@@ -226,7 +233,7 @@ impl MainView {
             ),
             Some(_) => ("✓", success, format!("Installed from {source}, up to date")),
         };
-        let text_color = if mark == "✓" || mark == "·" {
+        let text_color = if matches!(mark, "✓" | "·" | "") {
             muted
         } else {
             color
@@ -237,7 +244,15 @@ impl MainView {
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
-            .child(div().flex_none().text_color(color).child(mark))
+            .child(if checking {
+                Spinner::new().xsmall().color(muted).into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .text_color(color)
+                    .child(mark)
+                    .into_any_element()
+            })
             .child(
                 div()
                     .min_w_0()
@@ -312,7 +327,24 @@ impl MainView {
         }
         match entry.map(|e| &e.state) {
             None | Some(CheckState::Checking) => {
-                line = line.child("· checking for updates…");
+                line = line.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .id(SharedString::from(format!("checking-{id}")))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Asking each skill's source for a newer version. This can take a minute.",
+                            )
+                            .build(window, cx)
+                        })
+                        .child("·")
+                        .child(Spinner::new().xsmall().color(muted))
+                        .child(format!(
+                            "checking {} for updates…",
+                            plural(installed, "skill")
+                        )),
+                );
             }
             Some(CheckState::Failed(err)) => {
                 line = line
