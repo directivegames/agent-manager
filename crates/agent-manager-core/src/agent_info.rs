@@ -888,7 +888,8 @@ fn gemini_memories(text: &str) -> Option<String> {
 
 /// A program on the PATH, or where the agent's installer or app puts it
 /// when the PATH does not have it. An app started from the macOS Finder
-/// gets a short PATH, without what the user's shell adds.
+/// gets a short PATH, without what the user's shell adds; on Windows the
+/// app's PATH can be older than the one saved in the registry.
 pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")
         .and_then(|path| on_path(name, &path))
@@ -909,6 +910,16 @@ fn on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| p.is_file())
+}
+
+/// `path` with `dir` in front, or `None` when `path` has it already. A
+/// program found outside the app's PATH runs with its own folder on it, so
+/// it finds what sits next to it: `npx` needs `node`.
+fn with_folder(path: &std::ffi::OsStr, dir: &Path) -> Option<std::ffi::OsString> {
+    if dir.as_os_str().is_empty() || std::env::split_paths(path).any(|d| d == dir) {
+        return None;
+    }
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(path))).ok()
 }
 
 /// Runs a program with no window and no input, and returns what it wrote.
@@ -946,6 +957,10 @@ fn run_with(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(bool, String)> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = program.parent().and_then(|dir| with_folder(&path, dir)) {
+        command.env("PATH", path);
+    }
     command
         .args(args)
         .stdin(Stdio::null())
@@ -1085,12 +1100,106 @@ mod elsewhere {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod elsewhere {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::path::PathBuf;
+
+    /// Looks in the PATH saved in the registry. An app keeps the PATH it
+    /// started with, so it misses a folder added after that, such as
+    /// Node's when Node was installed while the app was open, and a
+    /// program that starts it may hand it a PATH of its own.
+    pub fn find(name: &str) -> Option<PathBuf> {
+        super::on_path(name, &saved_path()?)
+    }
+
+    /// The system's PATH and then the user's, as Windows joins them for a
+    /// new sign-in.
+    pub(super) fn saved_path() -> Option<OsString> {
+        let parts: Vec<OsString> = [
+            (HKEY_LOCAL_MACHINE, MACHINE_KEY),
+            (HKEY_CURRENT_USER, USER_KEY),
+        ]
+        .into_iter()
+        .filter_map(|(root, key)| read_string(root, key, "Path"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(std::ffi::OsStr::new(";")))
+    }
+
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = -2_147_483_647;
+    const HKEY_LOCAL_MACHINE: Hkey = -2_147_483_646;
+    const MACHINE_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    const USER_KEY: &str = "Environment";
+    /// A string value. One saved as `REG_EXPAND_SZ` comes back expanded.
+    const RRF_RT_REG_SZ: u32 = 0x2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: Hkey,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut std::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    }
+
+    /// A string value from the registry, or `None` when it is not there.
+    fn read_string(root: Hkey, key: &str, value: &str) -> Option<OsString> {
+        let (key, value) = (wide(key), wide(value));
+        let get = |data: *mut u16, size: &mut u32| {
+            // SAFETY: the names end in a zero, and `data` holds `size` bytes
+            // or is null.
+            unsafe {
+                RegGetValueW(
+                    root,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    data.cast(),
+                    size,
+                )
+            }
+        };
+        // The value can grow between the two calls, so try again then.
+        for _ in 0..3 {
+            let mut size = 0;
+            if get(std::ptr::null_mut(), &mut size) != 0 {
+                return None;
+            }
+            let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+            match get(buffer.as_mut_ptr(), &mut size) {
+                0 => {
+                    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+                    return Some(OsString::from_wide(&buffer[..len]));
+                }
+                ERROR_MORE_DATA => continue,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    const ERROR_MORE_DATA: i32 = 234;
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod elsewhere {
     use std::path::PathBuf;
 
-    /// Windows gives every app the user's PATH, so there is nowhere else
-    /// to look.
+    /// Other systems: nowhere else to look.
     pub fn find(_name: &str) -> Option<PathBuf> {
         None
     }
@@ -1103,6 +1212,60 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_program_runs_with_its_folder_first_on_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([other.path()]).unwrap();
+        let joined = with_folder(&path, dir.path()).unwrap();
+        let folders: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(folders, [dir.path(), other.path()]);
+    }
+
+    #[test]
+    fn a_program_whose_folder_is_on_the_path_keeps_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert_eq!(with_folder(&path, dir.path()), None);
+    }
+
+    #[test]
+    fn a_program_running_from_outside_the_path_can_start_its_neighbours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, script) = if cfg!(windows) {
+            ("outer.cmd", "@echo off\r\ninner\r\n")
+        } else {
+            ("outer", "#!/bin/sh\ninner\n")
+        };
+        let (inner, inner_script) = if cfg!(windows) {
+            ("inner.cmd", "@echo off\r\necho inner ran\r\n")
+        } else {
+            ("inner", "#!/bin/sh\necho inner ran\n")
+        };
+        write(&dir.path().join(program), script);
+        write(&dir.path().join(inner), inner_script);
+        #[cfg(unix)]
+        for name in [program, inner] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file = dir.path().join(name);
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let text = run(&dir.path().join(program), &[], Duration::from_secs(30)).unwrap();
+        assert_eq!(text.trim(), "inner ran");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_saved_path_has_the_windows_folder() {
+        let path = elsewhere::saved_path().unwrap();
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        assert!(
+            std::env::split_paths(&path).any(|d| d.as_os_str().eq_ignore_ascii_case(&windows)),
+            "{}",
+            path.display()
+        );
     }
 
     #[test]

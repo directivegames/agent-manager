@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- On Windows, skill update checks find `npx` when the app was started with an old PATH, such as before Node.js was installed. Programs are looked for in the PATH saved in Windows too, and run with their own folder on the PATH.
+
 ## 0.3.8 (2026-12-14)
 
 - Sessions from every Claude Code profile are listed: `~/.claude`, each `~/.claude-<name>`, and `CLAUDE_CONFIG_DIR`. With more than one profile, each has a level of its own under Claude Code, above its folders.
