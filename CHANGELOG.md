@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.11 (2026-12-14)
 
 - Clean up old sessions: the brush button above the tree, or **Clean up old sessions…** on an agent, profile or folder, lists the sessions not changed for longer than an age you pick (days, weeks or months) and moves the ones you leave ticked to the Recycle Bin, with their child sessions. The dialog stays open and shows how far it has got, and Stop ends it early.
 
