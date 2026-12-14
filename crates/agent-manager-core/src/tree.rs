@@ -12,6 +12,8 @@ use crate::sessions::{AgentKind, SessionInfo, matches};
 /// A row of the tree, stable across scans so selection and folding stay.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeId {
+    /// The shared agent setup in `~/.agents`.
+    Shared,
     Agent(AgentKind),
     /// The agent and the folder's key: its path, or [`SCRATCH`].
     Folder(AgentKind, String),
@@ -26,6 +28,8 @@ pub const SCRATCH: &str = "scratch";
 /// What a row shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowKind {
+    /// The shared agent setup, above the agents.
+    Shared,
     Agent {
         agent: AgentKind,
         folders: usize,
@@ -55,8 +59,13 @@ pub struct Row {
 
 #[derive(Debug, Default)]
 pub struct Tree {
+    /// Whether the shared setup's row is shown.
+    shared: bool,
     agents: Vec<AgentNode>,
 }
+
+/// What the shared setup's row matches in a search.
+const SHARED_WORDS: &str = "shared setup ~/.agents";
 
 #[derive(Debug)]
 struct AgentNode {
@@ -124,8 +133,9 @@ pub fn folder_name(path: &str) -> &str {
 
 impl Tree {
     /// The tree of `sessions` (newest first), keeping only the sessions
-    /// that match `query` and the ones above them.
-    pub fn build(sessions: &[SessionInfo], query: &str) -> Self {
+    /// that match `query` and the ones above them. `shared` puts the shared
+    /// setup's row on top, when the search matches it too.
+    pub fn build(sessions: &[SessionInfo], query: &str, shared: bool) -> Self {
         let index: HashMap<(AgentKind, &str), usize> = sessions
             .iter()
             .enumerate()
@@ -215,7 +225,8 @@ impl Tree {
                 .sort_by_key(|f| (f.key != SCRATCH, std::cmp::Reverse(f.latest)));
         }
         agents.sort_by_key(|a| a.agent as u8);
-        Self { agents }
+        let shared = shared && SHARED_WORDS.contains(&query.to_lowercase());
+        Self { shared, agents }
     }
 
     /// How many sessions the tree holds, children included.
@@ -237,6 +248,16 @@ impl Tree {
     ) -> Vec<Row> {
         let open = |id: &NodeId| all || expanded.contains(id);
         let mut rows = Vec::new();
+        if self.shared {
+            rows.push(Row {
+                id: NodeId::Shared,
+                parent: None,
+                depth: 0,
+                kind: RowKind::Shared,
+                expandable: false,
+                expanded: false,
+            });
+        }
         for agent in &self.agents {
             let id = NodeId::Agent(agent.agent);
             let is_open = open(&id);
@@ -457,6 +478,7 @@ mod tests {
             .into_iter()
             .map(|r| {
                 let name = match r.kind {
+                    RowKind::Shared => "Shared setup".to_string(),
                     RowKind::Agent { agent, .. } => agent.label().to_string(),
                     RowKind::Folder { name, sessions, .. } => format!("{name} ({sessions})"),
                     RowKind::Session { index, .. } => sessions[index].id.clone(),
@@ -469,7 +491,7 @@ mod tests {
     #[test]
     fn sessions_group_by_agent_and_folder_with_children_under_their_parent() {
         let sessions = sample();
-        let tree = Tree::build(&sessions, "");
+        let tree = Tree::build(&sessions, "", false);
         assert_eq!(
             everything(&tree, &sessions),
             [
@@ -492,7 +514,7 @@ mod tests {
     #[test]
     fn scratch_folders_come_first_even_when_used_least_recently() {
         let sessions = sample();
-        let tree = Tree::build(&sessions, "");
+        let tree = Tree::build(&sessions, "", false);
         let keys: Vec<&str> = tree.agents[0]
             .folders
             .iter()
@@ -504,10 +526,25 @@ mod tests {
     #[test]
     fn a_search_keeps_the_sessions_above_a_match() {
         let sessions = sample();
-        let tree = Tree::build(&sessions, "review");
+        let tree = Tree::build(&sessions, "review", true);
         assert_eq!(
             everything(&tree, &sessions),
             ["Claude Code", "  develop (2)", "    tpl", "      review"]
+        );
+    }
+
+    #[test]
+    fn the_shared_setup_row_comes_first_and_drops_out_of_unrelated_searches() {
+        let sessions = sample();
+        let rows = |query: &str| everything(&Tree::build(&sessions, query, true), &sessions);
+        assert_eq!(rows("")[..2], ["Shared setup", "Claude Code"]);
+        assert_eq!(rows("Shared")[0], "Shared setup");
+        assert_eq!(rows("grit")[0], "Claude Code");
+        let tree = Tree::build(&sessions, "", true);
+        let all = tree.rows(&sessions, &HashSet::new(), false);
+        assert_eq!(
+            step(&all, Some(&NodeId::Shared), Move::Down).select,
+            Some(NodeId::Agent(AgentKind::Claude))
         );
     }
 
@@ -517,13 +554,13 @@ mod tests {
             session("a", "p", 1, Some(("b", ChildKind::Fork))),
             session("b", "p", 2, Some(("a", ChildKind::Fork))),
         ];
-        assert_eq!(Tree::build(&sessions, "").count(), 2);
+        assert_eq!(Tree::build(&sessions, "", false).count(), 2);
     }
 
     #[test]
     fn folded_rows_hide_what_is_under_them() {
         let sessions = sample();
-        let tree = Tree::build(&sessions, "");
+        let tree = Tree::build(&sessions, "", false);
         let open: HashSet<NodeId> = [
             NodeId::Agent(AgentKind::Claude),
             NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into()),
@@ -552,7 +589,7 @@ mod tests {
     #[test]
     fn the_keys_move_fold_and_climb() {
         let sessions = sample();
-        let tree = Tree::build(&sessions, "");
+        let tree = Tree::build(&sessions, "", false);
         let agent = NodeId::Agent(AgentKind::Claude);
         let grit = NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into());
         let main = NodeId::Session(AgentKind::Claude, "main".into());

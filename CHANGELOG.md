@@ -3,6 +3,14 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- A Shared setup row at the top of the tree, when you keep one set of instructions and skills for every agent in `~/.agents`. Its panel shows whether each agent's link to `AGENTS.md` and to the shared skills is in place, where each shared skill came from, each Claude Code profile, `LOCAL.md`, and whether the folder's git repo is in step with its remote. Run setup runs the setup's own script, which puts broken links back.
+- An agent's panel shows where an instruction file, a skills folder or a skill points when it is a link, and says when the file is the shared one.
+- Skill folders that are links are listed again. On Windows a linked skill folder was skipped, and a linked skills folder could fail with "untrusted mount point" (os error 448).
+- The instructions preview leaves out front matter, such as the header Cursor needs.
+- Panel sections have larger titles with their counts beside them, and a line between them. An agent's user instructions start folded, like its skills and memory.
+
 ## 0.3.5 (2026-12-14)
 
 - The window opens maximized if it was, and where it was even after Agent Manager quits some way other than closing it. A place on a screen that is gone opens in the middle of the main screen. This works the same as in the other DG apps, and your place is carried over.

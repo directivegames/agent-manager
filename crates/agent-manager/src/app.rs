@@ -14,13 +14,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use agent_manager_core::agent_info::{self, Info, Memory, Project, SkillDir, SkillSource};
+use agent_manager_core::agent_info::{self, Info, Memory, Note, Project, SkillDir, SkillSource};
 use agent_manager_core::clipboard;
 use agent_manager_core::image::{self as picture, Unshown};
 use agent_manager_core::sessions::{
     self, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo,
 };
 use agent_manager_core::settings::Settings;
+use agent_manager_core::shared;
 use agent_manager_core::trash;
 use agent_manager_core::tree::{self, Move, NodeId, Row, RowKind, Tree};
 use agent_manager_core::usage::{self, Usage};
@@ -42,6 +43,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::confirm::{Question, confirm};
+
+mod shared_panel;
+use shared_panel::SharedPanel;
 
 /// Height of one row in the session tree.
 const ROW_HEIGHT: f32 = 28.;
@@ -224,6 +228,9 @@ pub struct MainView {
     agents: HashMap<AgentKind, AgentPanel>,
     /// Each project folder's skills and memory, by agent and folder.
     projects: HashMap<(AgentKind, String), ProjectPanel>,
+    /// The shared agent setup in `~/.agents`, read at the start and each
+    /// time its row is selected.
+    shared: SharedPanel,
     agent_scroll: ScrollHandle,
 }
 
@@ -308,10 +315,12 @@ impl MainView {
             _watch_task: Task::ready(()),
             agents: HashMap::new(),
             projects: HashMap::new(),
+            shared: SharedPanel::default(),
             agent_scroll: ScrollHandle::new(),
         };
         this._watch_task = this.watch(cx);
         this.scan(cx);
+        this.read_shared(cx);
         this
     }
 
@@ -384,7 +393,7 @@ impl MainView {
     /// Builds the tree again for the search box's text.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.query = self.search.read(cx).value().trim().to_string();
-        self.tree = Tree::build(&self.sessions, &self.query);
+        self.tree = Tree::build(&self.sessions, &self.query, self.shared.setup.is_some());
         if !self.query.is_empty() {
             self.search_expanded = self
                 .tree
@@ -443,6 +452,12 @@ impl MainView {
         self.reveal();
         match &id {
             NodeId::Session(_, session) => self.open(session.clone(), cx),
+            NodeId::Shared => {
+                self.panel_cursor = None;
+                self.agent_scroll.set_offset(Point::default());
+                // Read again each time: links and the repo change.
+                self.read_shared(cx)
+            }
             NodeId::Agent(agent) => {
                 self.panel_cursor = None;
                 self.agent_scroll.set_offset(Point::default());
@@ -862,7 +877,7 @@ impl MainView {
     fn shows_panel(&self) -> bool {
         matches!(
             self.selected_row().map(|r| &r.kind),
-            Some(RowKind::Agent { .. } | RowKind::Folder { scratch: false, .. })
+            Some(RowKind::Shared | RowKind::Agent { .. } | RowKind::Folder { scratch: false, .. })
         )
     }
 
@@ -1132,6 +1147,20 @@ impl MainView {
 
         let (icon, name, meta, badge): (Option<Icon>, String, String, Option<&str>) =
             match &row.kind {
+                RowKind::Shared => {
+                    let problems = self.shared.setup.as_ref().map_or(0, |s| s.problems());
+                    let (color, meta) = if problems > 0 {
+                        (theme.warning, format!("{problems} to fix"))
+                    } else {
+                        (theme.link, "~/.agents".into())
+                    };
+                    (
+                        Some(Icon::new(IconName::Link).text_color(color)),
+                        "Shared setup".into(),
+                        meta,
+                        None,
+                    )
+                }
                 RowKind::Agent { agent, folders } => (
                     None,
                     agent.label().to_string(),
@@ -1181,7 +1210,7 @@ impl MainView {
                     )
                 }
             };
-        let is_top = matches!(row.kind, RowKind::Agent { .. });
+        let is_top = matches!(row.kind, RowKind::Agent { .. } | RowKind::Shared);
 
         div()
             .id(ix)
@@ -1266,6 +1295,7 @@ impl MainView {
         };
         let folder = match &row.kind {
             RowKind::Folder { path, .. } => Some(PathBuf::from(path)).filter(|p| p.is_dir()),
+            RowKind::Shared => self.shared.setup.as_ref().map(|s| s.root.clone()),
             _ => None,
         };
         move |mut menu, _, cx| {
@@ -1391,22 +1421,58 @@ impl MainView {
 
         let mut body = PanelBody::default();
         if let Some(info) = info {
-            // User instructions, each file a stop for the keys.
-            let first = info.instructions.first().map(|n| n.path.clone());
-            body.add(
-                h_flex()
-                    .pt_4()
-                    .pb_1()
-                    .gap_2()
-                    .child(section_title("User instructions").flex_1())
-                    .when_some(first.filter(|p| p.exists()), |row, path| {
-                        row.child(reveal_button("reveal-instructions".into(), path, false))
-                    }),
+            // User instructions, folded until opened: each file's path,
+            // and when opened its text, each file a stop for the keys.
+            let success = theme.success;
+            let is_shared = |note: &Note| {
+                note.link.as_deref().is_some_and(|to| {
+                    self.shared
+                        .setup
+                        .as_ref()
+                        .is_some_and(|s| shared::same(to, &s.instructions))
+                })
+            };
+            let section = format!("{}/instructions", agent.label());
+            let open = self.panel_open.contains(&section);
+            let mut badges = vec![badge(plural(info.instructions.len(), "file"), muted)];
+            if info.instructions.iter().any(is_shared) {
+                badges.push(badge("shared", success));
+            }
+            let button = info
+                .instructions
+                .first()
+                .map(|n| n.path.clone())
+                .filter(|p| p.exists())
+                .map(|p| reveal_button("reveal-instructions".into(), p, false).into_any_element());
+            let head = self.section_head(
+                section.clone(),
+                title_row("User instructions", badges),
+                button,
+                false,
+                cx,
             );
+            body.add_item(section.clone(), None, true, head);
+            let theme = cx.theme();
             if let Some(why) = info.elsewhere {
-                body.add(div().text_sm().text_color(muted).child(why));
+                body.add(div().pl_6().text_sm().text_color(muted).child(why));
             }
             for (i, note) in info.instructions.iter().enumerate() {
+                let path = match &note.link {
+                    Some(to) => format!("{} → {}", note.path.display(), to.display()),
+                    None => note.path.display().to_string(),
+                };
+                if !open {
+                    body.add(
+                        div()
+                            .pl_6()
+                            .text_xs()
+                            .text_color(muted)
+                            .font_family(theme.mono_font_family.clone())
+                            .truncate()
+                            .child(path),
+                    );
+                    continue;
+                }
                 let key = format!("{}/note/{}", agent.label(), note.path.display());
                 let text = match &note.text {
                     None => div().text_sm().text_color(muted).child("(not there)"),
@@ -1422,12 +1488,15 @@ impl MainView {
                         .child(
                             TextView::markdown(
                                 SharedString::from(format!("instructions-{i}")),
-                                text.trim().to_string(),
+                                // Without front matter, such as the header
+                                // Cursor needs on the shared file.
+                                agent_info::body(text).trim().to_string(),
                             )
                             .selectable(true),
                         ),
                 };
                 let lit = self.cursor_frame(&key, cx);
+                let shared = is_shared(note);
                 let row = div()
                     .w_full()
                     .min_w_0()
@@ -1440,10 +1509,32 @@ impl MainView {
                             .text_xs()
                             .text_color(muted)
                             .font_family(theme.mono_font_family.clone())
-                            .child(note.path.display().to_string()),
+                            .child(path),
                     )
+                    .when(shared, |d| {
+                        d.child(
+                            h_flex()
+                                .px_1()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("A link to the instructions every agent shares. Editing it edits them for all.")
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("open-shared-{i}")))
+                                        .text_color(theme.link)
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .child("Shared setup")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            window.focus(&this.tree_focus, cx);
+                                            this.select(NodeId::Shared, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .child(div().pt_1().pb_2().child(text));
-                body.add_item(key, None, false, row);
+                body.add_item(key, Some(section.clone()), false, row.pl_5());
             }
 
             let key = agent.label().to_string();
@@ -1722,18 +1813,20 @@ impl MainView {
     }
 
     /// A section heading that opens and closes the section, with an
-    /// optional button at the right.
+    /// optional button at the right. `rule` draws a line above it, to
+    /// part it from the section before.
     fn section_head(
         &self,
         key: String,
-        title: String,
+        title: Div,
         button: Option<AnyElement>,
+        rule: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.panel_open.contains(&key);
-        let muted = cx.theme().muted_foreground;
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let lit = self.cursor_frame(&key, cx);
-        div().w_full().min_w_0().mt_2().child(
+        section_rule(rule, border).child(
             h_flex()
                 .px_1()
                 .rounded_md()
@@ -1748,7 +1841,7 @@ impl MainView {
                         .gap_1()
                         .cursor_pointer()
                         .child(chevron(open, muted))
-                        .child(section_title(&title))
+                        .child(title)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.panel_focus, cx);
                             this.toggle_opened(&key, cx)
@@ -1764,10 +1857,10 @@ impl MainView {
         key: String,
         number: Option<usize>,
         name: &str,
-        path: &Path,
-        text: &str,
+        file: NoteFile,
         cx: &mut Context<Self>,
     ) -> Div {
+        let NoteFile { path, text, link } = file;
         let open = self.panel_open.contains(&key);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1813,6 +1906,15 @@ impl MainView {
                             )
                         })
                         .child(div().text_sm().truncate().child(name.to_string()))
+                        .when_some(link, |d, to| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("→ {}", to.display())),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.panel_focus, cx);
                             this.toggle_opened(&key, cx)
@@ -1833,7 +1935,9 @@ impl MainView {
     ) {
         let key = format!("{key}/skills");
         let total = agent_info::skill_count(dirs);
-        let head = self.section_head(key.clone(), format!("Skills · {total}"), None, cx);
+        let muted = cx.theme().muted_foreground;
+        let title = title_row("Skills", [badge(total.to_string(), muted)]);
+        let head = self.section_head(key.clone(), title, None, !body.is_empty(), cx);
         body.add_item(key.clone(), None, true, head);
         if !self.panel_open.contains(&key) {
             return;
@@ -1861,7 +1965,15 @@ impl MainView {
             .enumerate()
             .filter(|(_, d)| !d.skills.is_empty())
         {
-            let mut label = format!("{} · {}", dir.path.display(), dir.skills.len());
+            let mut label = match &dir.link {
+                Some(to) => format!(
+                    "{} → {} · {}",
+                    dir.path.display(),
+                    to.display(),
+                    dir.skills.len()
+                ),
+                None => format!("{} · {}", dir.path.display(), dir.skills.len()),
+            };
             match &dir.source {
                 SkillSource::Own => {}
                 SkillSource::Shared => label.push_str(" · shared by agents"),
@@ -1897,8 +2009,11 @@ impl MainView {
                     item.clone(),
                     Some(number),
                     &skill.name,
-                    &skill.path,
-                    &skill.text,
+                    NoteFile {
+                        path: &skill.path,
+                        text: &skill.text,
+                        link: skill.link.as_deref(),
+                    },
                     cx,
                 );
                 body.add_item(item, Some(key.clone()), true, row.pl_5());
@@ -1931,10 +2046,13 @@ impl MainView {
             memory.path.clone(),
             memory.path.is_dir(),
         );
+        let muted = cx.theme().muted_foreground;
+        let title = title_row("Memory", [badge(plural(memory.files.len(), "note"), muted)]);
         let head = self.section_head(
             key.clone(),
-            format!("Memory · {}", plural(memory.files.len(), "note")),
+            title,
             Some(button.into_any_element()),
+            !body.is_empty(),
             cx,
         );
         body.add_item(key.clone(), None, true, head);
@@ -1943,7 +2061,13 @@ impl MainView {
         }
         for file in memory.files.iter().take(MAX_LISTED) {
             let item = format!("{key}/{}", file.path.display());
-            let row = self.note_row(item.clone(), None, &file.name, &file.path, &file.text, cx);
+            let row = self.note_row(
+                item.clone(),
+                None,
+                &file.name,
+                NoteFile::plain(&file.path, &file.text),
+                cx,
+            );
             body.add_item(item, Some(key.clone()), true, row.pl_5());
         }
         if memory.files.len() > MAX_LISTED {
@@ -1976,6 +2100,7 @@ impl MainView {
         };
         let session = match &row.kind {
             RowKind::Session { index, .. } => &self.sessions[*index],
+            RowKind::Shared => return self.render_shared(cx),
             RowKind::Agent { agent, folders } => {
                 return self.render_agent(*agent, *folders, cx);
             }
@@ -2414,6 +2539,24 @@ struct PanelBody {
     items: Vec<PanelItem>,
 }
 
+/// The file a skill or memory note shows: where it is, its text, and
+/// where its folder points when that is a link.
+struct NoteFile<'a> {
+    path: &'a Path,
+    text: &'a str,
+    link: Option<&'a Path>,
+}
+
+impl<'a> NoteFile<'a> {
+    fn plain(path: &'a Path, text: &'a str) -> Self {
+        Self {
+            path,
+            text,
+            link: None,
+        }
+    }
+}
+
 /// A stop for the keys in a panel.
 #[derive(Clone)]
 struct PanelItem {
@@ -2427,6 +2570,10 @@ struct PanelItem {
 }
 
 impl PanelBody {
+    fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+
     fn add(&mut self, element: impl IntoElement) {
         self.children.push(
             div()
@@ -2477,12 +2624,44 @@ fn chevron(open: bool, color: Hsla) -> Icon {
     .text_color(color)
 }
 
-/// A section's title in the agent and project panels.
+/// A section's title in a panel: a step larger than the text under it,
+/// so the sections stand apart.
 fn section_title(text: &str) -> Div {
     div()
-        .text_xs()
+        .text_base()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text.to_uppercase())
+        .child(text.to_string())
+}
+
+/// The space above a section, with a line when it follows another one.
+fn section_rule(rule: bool, border: Hsla) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .mt_3()
+        .when(rule, |d| d.pt_3().border_t_1().border_color(border))
+}
+
+/// A small pill after a section's title: a count, or how the section
+/// stands, in that colour.
+fn badge(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px_2()
+        .rounded_full()
+        .text_xs()
+        .text_color(color)
+        .bg(color.opacity(0.12))
+        .child(text.into())
+}
+
+/// A section's title followed by its badges.
+fn title_row(text: &str, badges: impl IntoIterator<Item = Div>) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_2()
+        .child(section_title(text))
+        .children(badges)
 }
 
 /// A button that shows a file in the file manager, or opens a folder.

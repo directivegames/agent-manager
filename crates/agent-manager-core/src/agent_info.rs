@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 
 use crate::sessions::AgentKind;
+use crate::shared::{follow, link_target};
 
 /// More than this of an instruction file is left out.
 const MAX_TEXT: usize = 32 * 1024;
@@ -47,6 +48,8 @@ pub struct Info {
 pub struct Note {
     pub path: PathBuf,
     pub text: Option<String>,
+    /// Where the file points, when it is a link.
+    pub link: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +60,8 @@ pub struct Skill {
     pub path: PathBuf,
     /// The whole `SKILL.md`, cut at a length that is plenty to read.
     pub text: String,
+    /// Where the skill's folder points, when it is a link.
+    pub link: Option<PathBuf>,
 }
 
 /// A folder an agent loads skills from, and the skills in it.
@@ -69,6 +74,8 @@ pub struct SkillDir {
     /// Why the folder could not be read, when it is there but unreadable,
     /// such as a link to a folder that is gone.
     pub error: Option<String>,
+    /// Where the folder points, when it is a link.
+    pub link: Option<PathBuf>,
 }
 
 /// Where a folder of skills comes from.
@@ -292,6 +299,7 @@ fn skill_dir(path: PathBuf, source: SkillSource) -> SkillDir {
         source,
         skills: skills(&path),
         error: unreadable(&path),
+        link: link_target(&path),
         path,
     }
 }
@@ -388,7 +396,7 @@ fn sub_dirs(dir: &Path) -> Vec<PathBuf> {
 fn unreadable(dir: &Path) -> Option<String> {
     // A link is there even when what it points to is not.
     std::fs::symlink_metadata(dir).ok()?;
-    match std::fs::read_dir(dir) {
+    match std::fs::read_dir(follow(dir)) {
         Ok(_) => None,
         Err(err) => Some(match std::fs::read_link(dir) {
             Ok(target) => format!(
@@ -650,7 +658,7 @@ pub fn parse_version(text: &str) -> Option<String> {
 }
 
 fn note(path: &Path) -> Note {
-    let text = std::fs::read_to_string(path).ok().map(|mut text| {
+    let text = std::fs::read_to_string(follow(path)).ok().map(|mut text| {
         if text.len() > MAX_TEXT {
             let mut end = MAX_TEXT;
             while !text.is_char_boundary(end) {
@@ -664,6 +672,7 @@ fn note(path: &Path) -> Note {
     Note {
         path: path.to_path_buf(),
         text,
+        link: link_target(path),
     }
 }
 
@@ -710,7 +719,9 @@ fn skills(root: &Path) -> Vec<Skill> {
 }
 
 fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
-    let file = dir.join("SKILL.md");
+    let link = link_target(dir);
+    let real = follow(dir);
+    let file = real.join("SKILL.md");
     if let Some(text) = note(&file).text {
         let (name, description) = front_matter(&text);
         let folder = dir
@@ -722,20 +733,26 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
             description: description.unwrap_or_default(),
             path: file,
             text,
+            link,
         });
         return;
     }
     if depth == 0 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(&real) else {
         return;
     };
+    // A linked skill folder counts as a folder: on Windows its entry says
+    // only that it is a link.
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .map(|e| e.path())
+        .filter(|e| {
+            e.file_type()
+                .is_ok_and(|t| t.is_dir() || (t.is_symlink() && follow(&e.path()).is_dir()))
+        })
+        .map(|e| dir.join(e.file_name()))
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -821,7 +838,7 @@ fn gemini_memories(text: &str) -> Option<String> {
 /// A program on the PATH, or where the agent's installer or app puts it
 /// when the PATH does not have it. An app started from the macOS Finder
 /// gets a short PATH, without what the user's shell adds.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")
         .and_then(|path| on_path(name, &path))
         .or_else(|| elsewhere::find(name))
@@ -845,7 +862,7 @@ fn on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
 
 /// Runs a program with no window and no input, and returns what it wrote.
 /// Gives up after `timeout`, leaving the program to finish on its own.
-fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+pub(crate) fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let mut command = os::command(program);
     command
         .args(args)
@@ -1135,6 +1152,37 @@ mod tests {
         assert_eq!(memory.path, home.join(".codex").join("memories"));
         assert_eq!(memory.files[0].name, "shell");
         assert_eq!(memory.files[0].text, "Uses PowerShell.");
+    }
+
+    #[test]
+    fn linked_skill_folders_and_files_are_followed_and_say_where_they_point() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let shared = home.join(".agents/skills/backlog");
+        write(&shared.join("SKILL.md"), "---\nname: backlog\n---\n");
+        write(&home.join(".agents/AGENTS.md"), "shared");
+        std::fs::create_dir_all(home.join(".claude/skills")).unwrap();
+        symlink_dir(&shared, home.join(".claude/skills/backlog")).unwrap();
+        symlink_file(
+            home.join(".agents/AGENTS.md"),
+            home.join(".claude/CLAUDE.md"),
+        )
+        .unwrap();
+
+        let info = read_files(AgentKind::Claude, home, home);
+        let skill = &info.skills[0].skills[0];
+        assert_eq!(skill.name, "backlog");
+        assert_eq!(skill.link.as_deref(), Some(shared.as_path()));
+        let note = &info.instructions[0];
+        assert_eq!(note.text.as_deref(), Some("shared"));
+        assert_eq!(
+            note.link.as_deref(),
+            Some(home.join(".agents/AGENTS.md").as_path())
+        );
     }
 
     /// Each folder that holds skills, as its source and its skills' names.

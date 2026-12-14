@@ -11,6 +11,7 @@ pub mod gemini;
 pub mod image;
 pub mod sessions;
 pub mod settings;
+pub mod shared;
 pub mod trash;
 pub mod tree;
 pub mod usage;

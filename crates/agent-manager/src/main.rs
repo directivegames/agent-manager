@@ -89,7 +89,7 @@ fn main() {
 
 actions!(agent_manager, [Quit]);
 
-// The icons the tree uses beyond GPUI Kit's defaults. An icon that is in
+// The icons the app uses beyond GPUI Kit's defaults. An icon that is in
 // neither set draws blank.
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -97,9 +97,12 @@ gpui_kit::assets::icon_assets!(
         ClockArrowDown,
         ClockArrowUp,
         CornerDownRight,
+        GitBranch,
         GitFork,
         IterationCw,
-        RefreshCw
+        Link,
+        RefreshCw,
+        Wrench
     ]
 );
 
