@@ -19,9 +19,9 @@ base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # Updates, packaging and the shared UI (themes, the theme button, the update line), shared
 # with grit, periscope, model-viewer and winnow:
 # https://github.com/directivegames/dg-app-kit
-dg-dist = "0.5.0"
-dg-ui = "0.5.0"
-dg-update = "0.5.0"
+dg-dist = "0.6.0"
+dg-ui = "0.6.0"
+dg-update = "0.6.0"
 dirs = "7.0.0"
 # dg-ui is built on this GPUI Kit: move both together.
 gpui-kit = "0.13.0"

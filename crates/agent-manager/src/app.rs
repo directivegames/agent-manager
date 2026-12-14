@@ -20,7 +20,7 @@ use agent_manager_core::image::{self as picture, Unshown};
 use agent_manager_core::sessions::{
     self, AgentKind, ChildKind, Entry, EntryKind, Role, SessionInfo,
 };
-use agent_manager_core::settings::{Settings, WindowPlace};
+use agent_manager_core::settings::Settings;
 use agent_manager_core::trash;
 use agent_manager_core::tree::{self, Move, NodeId, Row, RowKind, Tree};
 use agent_manager_core::usage::{self, Usage};
@@ -264,22 +264,8 @@ impl MainView {
             }
         })
         .detach();
-        // Remember where the window was when it closes, for the next start.
-        let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            let b = window.bounds();
-            let _ = view.update(cx, |this, _| {
-                this.settings.window = Some(WindowPlace {
-                    x: f32::from(b.origin.x),
-                    y: f32::from(b.origin.y),
-                    width: f32::from(b.size.width),
-                    height: f32::from(b.size.height),
-                });
-                // A failed save only loses the place.
-                let _ = this.settings.save(&Settings::default_file());
-            });
-            true
-        });
+        // Where the window is, kept for the next start.
+        dg_ui::window::keep(window_file(), window, cx);
         let tree_focus = cx.focus_handle();
         let mut this = Self {
             settings,
@@ -2546,16 +2532,23 @@ fn folder_color() -> Hsla {
     hsla(42. / 360., 0.92, 0.62, 1.)
 }
 
-/// Where the window opens: where it was last time, or in the middle of the
-/// main screen.
+/// The file dg-ui keeps the window's place in.
+pub fn window_file() -> std::path::PathBuf {
+    agent_manager_core::data_dir().join(dg_ui::window::FILE)
+}
+
+/// Where the window opens: where it was last time, maximized if it was, or
+/// in the middle of the main screen. Agent Manager 0.3 kept the place in
+/// settings.json; it is carried over once.
 pub fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
-    match settings.window {
-        Some(p) if p.width >= 200. && p.height >= 150. => WindowBounds::Windowed(Bounds {
-            origin: point(px(p.x), px(p.y)),
-            size: size(px(p.width), px(p.height)),
-        }),
-        _ => WindowBounds::centered(None, size(px(1200.), px(760.)), cx),
-    }
+    let legacy = settings.window.map(|p| dg_ui::window::Place {
+        x: p.x,
+        y: p.y,
+        width: p.width,
+        height: p.height,
+        maximized: false,
+    });
+    dg_ui::window::bounds(&window_file(), size(px(1200.), px(760.)), || legacy, cx)
 }
 
 impl Render for MainView {

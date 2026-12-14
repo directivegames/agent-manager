@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-/// Where the window was when the app last closed.
+/// Where the window was when Agent Manager 0.3 last closed. dg-ui's
+/// `window.json` keeps it since; this is read once, to carry it over.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlace {
     pub x: f32,

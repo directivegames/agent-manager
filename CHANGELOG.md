@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- The window opens maximized if it was, and where it was even after Agent Manager quits some way other than closing it. A place on a screen that is gone opens in the middle of the main screen. This works the same as in the other DG apps, and your place is carried over.
+
 ## 0.3.4 (2026-12-13)
 
 - An agent's panel lists the skills it has with no setup: the skills Codex and Cursor come with, Claude Code's plugin skills, and the Claude app's own skills.
