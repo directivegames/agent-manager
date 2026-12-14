@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.9 (2026-12-14)
 
 - On Windows, skill update checks find `npx` when the app was started with an old PATH, such as before Node.js was installed. Programs are looked for in the PATH saved in Windows too, and run with their own folder on the PATH.
 
