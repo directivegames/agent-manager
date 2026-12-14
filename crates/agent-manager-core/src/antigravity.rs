@@ -181,6 +181,7 @@ fn scan_conversation(
         modified,
         size,
         parent,
+        profile: None,
     })
 }
 

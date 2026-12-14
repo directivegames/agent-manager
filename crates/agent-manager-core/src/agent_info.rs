@@ -777,7 +777,9 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
         return;
     };
     // A linked skill folder counts as a folder: on Windows its entry says
-    // only that it is a link.
+    // only that it is a link. The folders inside are reached from where
+    // the link points, not through it: Windows may refuse a path that goes
+    // through a link (see `follow`).
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
@@ -785,7 +787,7 @@ fn find_skills(dir: &Path, depth: usize, found: &mut Vec<Skill>) {
             e.file_type()
                 .is_ok_and(|t| t.is_dir() || (t.is_symlink() && follow(&e.path()).is_dir()))
         })
-        .map(|e| dir.join(e.file_name()))
+        .map(|e| real.join(e.file_name()))
         .collect();
     dirs.sort();
     for dir in dirs {
@@ -1259,6 +1261,34 @@ mod tests {
             note.link.as_deref(),
             Some(home.join(".agents/AGENTS.md").as_path())
         );
+    }
+
+    #[test]
+    fn skills_in_a_linked_skills_folder_are_read_from_where_it_points() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("app");
+        let shared = folder.join(".agents").join("skills");
+        write(
+            &shared.join("release/SKILL.md"),
+            "---\nname: release\n---\n",
+        );
+        std::fs::create_dir_all(folder.join(".claude")).unwrap();
+        // A relative link, as `npx skills` and the setup scripts make it.
+        symlink_dir(
+            Path::new("..").join(".agents").join("skills"),
+            folder.join(".claude").join("skills"),
+        )
+        .unwrap();
+
+        let project = read_project(AgentKind::Claude, &folder, None);
+        let dir = &project.skills[0];
+        assert_eq!(dir.link.as_deref(), Some(shared.as_path()));
+        // Not through the link: Windows can refuse such a path.
+        assert_eq!(dir.skills[0].path, shared.join("release").join("SKILL.md"));
     }
 
     /// Each folder that holds skills, as its source and its skills' names.

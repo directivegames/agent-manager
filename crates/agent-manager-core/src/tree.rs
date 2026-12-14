@@ -437,6 +437,7 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age),
             size: 0,
             parent: parent.map(|(p, k)| (p.to_string(), k)),
+            profile: None,
         }
     }
 

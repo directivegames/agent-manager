@@ -1168,7 +1168,7 @@ impl MainView {
             )
         });
 
-        let (icon, name, meta, badge): (Option<Icon>, String, String, Option<&str>) =
+        let (icon, name, meta, badge): (Option<Icon>, String, String, Option<SharedString>) =
             match &row.kind {
                 RowKind::Shared => {
                     let problems = self.shared.setup.as_ref().map_or(0, |s| s.problems());
@@ -1225,11 +1225,14 @@ impl MainView {
                     } else {
                         age
                     };
+                    // A child shows how it came from its parent; a session
+                    // from a second Claude Code profile shows that profile.
                     (
                         icon,
                         session.title.clone(),
                         meta,
-                        kind.map(ChildKind::label),
+                        kind.map(|k| SharedString::from(k.label()))
+                            .or_else(|| session.profile.clone().map(SharedString::from)),
                     )
                 }
             };
@@ -2401,8 +2404,12 @@ impl MainView {
                             ),
                     )
                     .child(div().text_xs().text_color(muted).child(format!(
-                        "{} · {folder}{}",
+                        "{}{} · {folder}{}",
                         agent.label(),
+                        session
+                            .profile
+                            .as_ref()
+                            .map_or(String::new(), |p| format!(" ({p})")),
                         session.path.display()
                     )))
                     .when_some(stats, |d, stats| {

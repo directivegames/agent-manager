@@ -3,6 +3,11 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- Sessions from every Claude Code profile are listed: `~/.claude`, each `~/.claude-<name>`, and `CLAUDE_CONFIG_DIR`. A session from another profile than `~/.claude` shows the profile's name.
+- A project's skills show again when its skills folder is a link, such as `.claude/skills` pointing to `.agents/skills`. On Windows the installed app found none there.
+
 ## 0.3.7 (2026-12-14)
 
 - Skills installed with the `skills` tool show where they came from, and whether they have an update or were changed here, from `npx skills check`. Update and Update all update them with `npx skills update`, and ask first when that would replace changes.

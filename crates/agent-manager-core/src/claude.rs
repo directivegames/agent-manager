@@ -32,22 +32,71 @@ pub(crate) const MAX_TOOL_OUTPUT: usize = 4_000;
 pub(crate) const MAX_TOOL_INPUT: usize = 2_000;
 
 pub struct Claude {
-    /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, or `~/.claude`.
+    /// One Claude Code profile's folder, such as `~/.claude`.
     root: PathBuf,
+    /// The profile's name, given to each of its sessions.
+    profile: Option<String>,
 }
 
 impl Claude {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            profile: None,
+        }
     }
 
-    /// Claude Code's folder on this machine, if there is one.
-    pub fn from_env() -> Option<Self> {
-        let root = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?;
-        root.join("projects").is_dir().then(|| Self::new(root))
+    /// Every Claude Code profile on this machine that has sessions.
+    pub fn from_env() -> Vec<Self> {
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+        profile_roots(&home, config_dir)
+            .into_iter()
+            .map(|root| Self {
+                profile: profile_name(&home, &root),
+                root,
+            })
+            .collect()
     }
+}
+
+/// The folders of the Claude Code profiles that have sessions (a `projects`
+/// folder): `CLAUDE_CONFIG_DIR`, `~/.claude`, then each `~/.claude-<name>`,
+/// each once.
+fn profile_roots(home: &Path, config_dir: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut more: Vec<PathBuf> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".claude-"))
+        .map(|e| e.path())
+        .collect();
+    more.sort();
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in config_dir
+        .into_iter()
+        .chain([home.join(".claude")])
+        .chain(more)
+    {
+        let same = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if root.join("projects").is_dir() && seen.insert(same) {
+            found.push(root);
+        }
+    }
+    found
+}
+
+/// The name a profile's sessions show: none for `~/.claude`, `<name>` for
+/// `~/.claude-<name>`, and the folder's name for any other folder.
+fn profile_name(home: &Path, root: &Path) -> Option<String> {
+    if root == home.join(".claude") {
+        return None;
+    }
+    let name = root.file_name()?.to_string_lossy();
+    Some(name.strip_prefix(".claude-").unwrap_or(&name).to_string())
 }
 
 impl Agent for Claude {
@@ -62,6 +111,10 @@ impl Agent for Claude {
         let mut sessions: Vec<SessionInfo> = dirs
             .flatten()
             .flat_map(|dir| scan_project(&dir.path()))
+            .map(|s| SessionInfo {
+                profile: self.profile.clone(),
+                ..s
+            })
             .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
         Ok(sessions)
@@ -129,6 +182,7 @@ pub fn scan_subagents(dir: &Path) -> Vec<SessionInfo> {
                     modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
                     size: meta.len(),
                     parent: None,
+                    profile: None,
                 }
             }
             None => match scan_file(&path) {
@@ -247,6 +301,7 @@ pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
         modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
         size,
         parent,
+        profile: None,
     }))
 }
 
@@ -689,6 +744,57 @@ mod tests {
         assert_eq!(parent(&started), Some(("dad".into(), ChildKind::Started)));
         assert_eq!(parent(&forked), Some(("dad".into(), ChildKind::Fork)));
         assert_eq!(parent(&compacted), None);
+    }
+
+    #[test]
+    fn every_profile_with_sessions_is_found_once() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let other = tempfile::tempdir().unwrap();
+        write(h.join(".claude").as_path(), "p", "a.jsonl", SESSION);
+        write(h.join(".claude-sb").as_path(), "p", "b.jsonl", SESSION);
+        write(h.join(".claude-zz").as_path(), "p", "c.jsonl", SESSION);
+        write(other.path(), "p", "d.jsonl", SESSION);
+        // A profile that has never run a session has no `projects` folder.
+        std::fs::create_dir_all(h.join(".claude-new")).unwrap();
+
+        let roots = profile_roots(h, Some(other.path().to_path_buf()));
+        assert_eq!(
+            roots,
+            [
+                other.path().to_path_buf(),
+                h.join(".claude"),
+                h.join(".claude-sb"),
+                h.join(".claude-zz"),
+            ]
+        );
+        // `CLAUDE_CONFIG_DIR` naming a profile does not list it twice.
+        assert_eq!(profile_roots(h, Some(h.join(".claude-sb"))).len(), 3);
+
+        let names: Vec<Option<String>> = roots.iter().map(|r| profile_name(h, r)).collect();
+        let folder = other.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            names,
+            [
+                Some(folder.into_owned()),
+                None,
+                Some("sb".into()),
+                Some("zz".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profiles_sessions_carry_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "p", "s1.jsonl", SESSION);
+        let claude = Claude {
+            root: dir.path().to_path_buf(),
+            profile: Some("sb".into()),
+        };
+        let found = claude.scan().unwrap();
+        assert_eq!(found[0].profile.as_deref(), Some("sb"));
+        assert!(crate::sessions::matches(&found[0], "login sb"));
     }
 
     #[test]

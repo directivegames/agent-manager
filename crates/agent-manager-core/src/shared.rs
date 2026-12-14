@@ -295,13 +295,28 @@ pub fn follow(path: &Path) -> PathBuf {
     path
 }
 
-/// A path without Windows' `\\?\` prefix, which junctions report.
+/// A path without Windows' `\\?\` prefix, which junctions report, and with
+/// `.` and `..` worked out, as Windows does, so a relative link's target
+/// reads as `D:\app\.agents\skills`, not `D:\app\.claude\..\.agents\skills`.
 fn plain(path: &Path) -> PathBuf {
+    use std::path::Component;
     let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => path.to_path_buf(),
+    let path = text.strip_prefix(r"\\?\").map_or(path, Path::new);
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            other => out.push(other),
+        }
     }
+    out
 }
 
 /// Whether `path` is inside `dir`, ignoring case on Windows.

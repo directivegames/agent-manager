@@ -83,6 +83,9 @@ pub struct SessionInfo {
     pub size: u64,
     /// The id of the session this one came from, and how.
     pub parent: Option<(String, ChildKind)>,
+    /// The Claude Code profile the session is from: `<name>` for
+    /// `~/.claude-<name>`. `None` for `~/.claude` and for other agents.
+    pub profile: Option<String>,
 }
 
 impl SessionInfo {
@@ -148,7 +151,7 @@ pub trait Agent: Send + Sync {
 /// The agents found on this machine.
 pub fn agents() -> Vec<Box<dyn Agent>> {
     let mut found: Vec<Box<dyn Agent>> = Vec::new();
-    if let Some(claude) = crate::claude::Claude::from_env() {
+    for claude in crate::claude::Claude::from_env() {
         found.push(Box::new(claude));
     }
     if let Some(codex) = crate::codex::Codex::from_env() {
@@ -247,15 +250,16 @@ pub fn files(session: &SessionInfo) -> Vec<PathBuf> {
 }
 
 /// Whether `session` matches what the user typed in the search box: every
-/// word must appear in the title, the project or the agent's name, in any
-/// case.
+/// word must appear in the title, the project, the agent's name or the
+/// profile's, in any case.
 pub fn matches(session: &SessionInfo, query: &str) -> bool {
     let haystack = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         session.title,
         session.project,
         session.agent.label(),
-        session.child_kind().map_or("", ChildKind::label)
+        session.child_kind().map_or("", ChildKind::label),
+        session.profile.as_deref().unwrap_or("")
     )
     .to_lowercase();
     query
@@ -351,6 +355,7 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH,
             size: 0,
             parent: parent.map(|k| ("p".to_string(), k)),
+            profile: None,
         }
     }
 
@@ -428,6 +433,7 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH,
             size: 0,
             parent: None,
+            profile: None,
         };
         assert!(matches(&session, ""));
         assert!(matches(&session, "LOGIN grit"));

@@ -276,6 +276,7 @@ pub fn scan_file(path: &Path) -> Result<Option<SessionInfo>> {
         modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
         size: meta.len(),
         parent,
+        profile: None,
     }))
 }
 

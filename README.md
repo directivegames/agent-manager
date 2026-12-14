@@ -5,13 +5,13 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 ## What it shows
 
 - Every session of these coding agents on this computer, in a tree: agent, with its own mark, then the folder the session worked in, then the session. Folders the Claude or Codex app made for a single chat are grouped under "Scratch folders", always first under their agent. Other folders show the one used last first.
-  - Claude Code: from `~/.claude/projects`, or `CLAUDE_CONFIG_DIR`.
+  - Claude Code: from `~/.claude/projects`, every other profile's `~/.claude-<name>/projects`, and `CLAUDE_CONFIG_DIR`. A session from another profile than `~/.claude` shows the profile's name beside its title, and searching for that name finds its sessions.
   - Codex: from `~/.codex/sessions` and `~/.codex/archived_sessions`, or the same folders in `CODEX_HOME`. Older compressed sessions are read too.
   - Cursor: agent chats from the editor and the `cursor-agent` command line, in `~/.cursor/projects`. Cursor keeps no tool results or times in these files, so the transcript shows prompts, replies and tool calls, with the time each prompt was sent.
   - Gemini CLI: from `~/.gemini/tmp`, or `.gemini/tmp` in `GEMINI_CLI_HOME`.
   - Antigravity: command-line conversations from `~/.gemini/antigravity-cli`, in full. The Antigravity app keeps its conversations encrypted, so for those only the documents it wrote (task, plan, walkthrough) are shown.
 - Child sessions under the session they came from: subagents, forks, sessions another session started or continued, the threads a Codex session spawned (approval reviews included), and the conversations an Antigravity conversation started.
-- A search box that narrows the tree by title, folder or agent, and keeps each match's parents.
+- A search box that narrows the tree by title, folder, agent or Claude Code profile, and keeps each match's parents.
 - The whole transcript of the session you pick: your prompts, the agent's replies and thinking, tool calls, and pictures (pasted images and screenshots tools took).
   - Tool results are folded to one line ("Result · 12 lines"); click it to open the result.
   - Oldest first or newest first: the two buttons at the top, with the one in use lit. The choice is kept.
