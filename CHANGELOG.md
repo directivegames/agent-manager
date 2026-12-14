@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- Skills installed with the `skills` tool show where they came from, and whether they have an update or were changed here, from `npx skills check`. Update and Update all update them with `npx skills update`, and ask first when that would replace changes.
+
 ## 0.3.6 (2026-12-14)
 
 - Markdown files have a Preview / Raw switch and a token count. In Raw you can edit a file and save it.

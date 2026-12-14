@@ -19,6 +19,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
   - Select text with the mouse and copy it with Ctrl+C (⌘C). Right-click a picture to copy it.
   - The open session reads itself again when its file changes, so a running session grows as you watch. Refresh reads it at once.
 - Each Markdown file shown (instructions, skills, memory notes, `AGENTS.md`, `LOCAL.md`) has a Preview / Raw switch and its token count. In Raw you can edit the file and save it (Ctrl+S, ⌘S on a Mac). Saving a link writes the file it points to, and a file changed elsewhere since you opened it is not overwritten unless you say so.
+- Skills installed with the `skills` tool (`npx skills add`) show where they came from, in an "installed from" column. When a Skills section with such skills opens, Agent Manager runs `npx skills check` in the background and marks each skill that has an update (↑) or was changed since it was installed (✎). Update updates one skill and Update all updates every one with an update, with `npx skills update`; you are asked first when that would replace changes made here. This needs Node.js and the network.
 - Skills show their header and body tokens, in columns at the right of each skill. Header tokens are the skill's name and description, which every session loads; body tokens are the rest of SKILL.md, loaded when the skill is used. The Skills title shows the totals. Tokens are counted with o200k_base, the same as the Genesys skill-check; Claude's own counts are close but not the same.
 - The shared agent setup, when you keep one `AGENTS.md` and one folder of skills for every agent in `~/.agents` (each agent's own file links to it). Its row sits at the top of the tree and shows how many links need fixing. Its panel shows:
   - each agent's instruction file joining `~/.agents/AGENTS.md`, and whether its link is in place, a real file, missing, broken or pointing elsewhere;
@@ -51,7 +52,7 @@ Ctrl (⌘ on macOS) with + and − makes the whole window larger or smaller, and
 
 In the search box, Enter or ↓ goes back to the tree and Esc clears the search.
 
-Agent Manager only reads these files, except when you delete a session, press Run setup, or save a file you edited. Deleting a session, after you confirm, moves its files (with its subagents' files) to the Recycle Bin (the Trash on macOS), where you can restore them.
+Agent Manager only reads these files, except when you delete a session, press Run setup, update a skill, or save a file you edited. Deleting a session, after you confirm, moves its files (with its subagents' files) to the Recycle Bin (the Trash on macOS), where you can restore them.
 
 ## Download
 

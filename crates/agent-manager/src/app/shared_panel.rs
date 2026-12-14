@@ -283,6 +283,7 @@ impl MainView {
                 None,
                 &name,
                 NoteFile::plain(&setup.instructions, text),
+                None,
                 cx,
             );
             body.add_item(key, None, true, row);
@@ -433,7 +434,7 @@ impl MainView {
             Some((path, text)) => {
                 let key = "shared/local-md".to_string();
                 let name = format!("{} · never leaves this computer", setup.short(path));
-                let row = self.note_row(key.clone(), None, &name, NoteFile::plain(path, text), cx);
+                let row = self.note_row(key.clone(), None, &name, NoteFile::plain(path, text), None, cx);
                 body.add_item(key, None, true, row);
             }
             None => body.add(

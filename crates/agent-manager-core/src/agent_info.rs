@@ -83,6 +83,9 @@ pub struct SkillDir {
     pub error: Option<String>,
     /// Where the folder points, when it is a link.
     pub link: Option<PathBuf>,
+    /// The lock file of the skills the `skills` tool installed here, if
+    /// it installed any.
+    pub lock: Option<crate::skill_updates::Lock>,
 }
 
 /// Where a folder of skills comes from.
@@ -315,7 +318,11 @@ fn skill_dirs(paths: Vec<PathBuf>) -> Vec<SkillDir> {
 }
 
 fn skill_dir(path: PathBuf, source: SkillSource) -> SkillDir {
+    let lock = matches!(source, SkillSource::Own | SkillSource::Shared)
+        .then(|| crate::skill_updates::lock_for(&path))
+        .flatten();
     SkillDir {
+        lock,
         source,
         skills: skills(&path),
         error: unreadable(&path),
@@ -889,7 +896,38 @@ fn on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
 /// Runs a program with no window and no input, and returns what it wrote.
 /// Gives up after `timeout`, leaving the program to finish on its own.
 pub(crate) fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let (ok, text) = run_with(os::command(program), program, args, timeout)?;
+    if !ok {
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
+        bail!("{} failed: {}", program.display(), last.trim());
+    }
+    Ok(text)
+}
+
+/// Runs a program in `dir` with extra environment variables, and returns
+/// whether it worked and what it wrote, so a failure's output can be shown.
+pub(crate) fn run_in(
+    program: &Path,
+    args: &[&str],
+    dir: &Path,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(bool, String)> {
     let mut command = os::command(program);
+    command.current_dir(dir).envs(env.iter().copied());
+    run_with(command, program, args, timeout)
+}
+
+fn run_with(
+    mut command: std::process::Command,
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String)> {
     command
         .args(args)
         .stdin(Stdio::null())
@@ -908,15 +946,7 @@ pub(crate) fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<St
         .with_context(|| format!("running {}", program.display()))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    if !output.status.success() {
-        let last = text
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("");
-        bail!("{} failed: {}", program.display(), last.trim());
-    }
-    Ok(text)
+    Ok((output.status.success(), text))
 }
 
 #[cfg(windows)]

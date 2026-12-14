@@ -47,8 +47,10 @@ use crate::confirm::{Question, confirm};
 
 mod markdown;
 mod shared_panel;
+mod skill_updates;
 use markdown::RawFile;
 use shared_panel::SharedPanel;
+use skill_updates::{ACTION_W, SOURCE_W, SkillCheck};
 
 /// Height of one row in the session tree.
 const ROW_HEIGHT: f32 = 28.;
@@ -245,6 +247,9 @@ pub struct MainView {
     /// Token counts of the texts the panels show, by a hash of the text.
     /// None while one is worked out.
     token_counts: RefCell<HashMap<u64, Option<usize>>>,
+    /// The update checks of skills put in with the `skills` tool, by lock
+    /// file.
+    skill_checks: RefCell<HashMap<PathBuf, SkillCheck>>,
     agent_scroll: ScrollHandle,
 }
 
@@ -333,6 +338,7 @@ impl MainView {
             copied: None,
             raw: HashMap::new(),
             token_counts: RefCell::default(),
+            skill_checks: RefCell::default(),
             agent_scroll: ScrollHandle::new(),
         };
         this._watch_task = this.watch(cx);
@@ -1935,11 +1941,18 @@ impl MainView {
         number: Option<usize>,
         name: &str,
         file: NoteFile,
+        source: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Div {
         let NoteFile {
             path, link, tokens, ..
         } = file;
+        let width = SKILL_ROW
+            + if source.is_some() {
+                SOURCE_W + ACTION_W
+            } else {
+                0.
+            };
         let open = self.panel_open.contains(&key);
         let edited = self.is_edited(path, cx);
         let preview = open.then(|| {
@@ -1983,7 +1996,7 @@ impl MainView {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .when(tokens.is_some(), |d| d.max_w(upx(SKILL_ROW)))
+                                .when(tokens.is_some(), |d| d.max_w(upx(width)))
                                 .child(div().min_w_0().text_sm().truncate().child(name.to_string()))
                                 .when(edited, |d| {
                                     d.child(
@@ -2008,7 +2021,8 @@ impl MainView {
                                     d.child(div().flex_1())
                                         .child(token_column(tokens::format(header), muted))
                                         .child(token_column(tokens::format(body), muted))
-                                }),
+                                })
+                                .children(source),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             window.focus(&this.panel_focus, cx);
@@ -2032,17 +2046,16 @@ impl MainView {
         let total = agent_info::skill_count(dirs);
         let muted = cx.theme().muted_foreground;
         let (header, body_tokens) = agent_info::skill_tokens(dirs);
-        let title = title_row(
-            "Skills",
-            [
-                badge(total.to_string(), muted),
-                div().text_xs().text_color(muted).child(format!(
-                    "{} header · {} body tokens",
-                    tokens::format(header),
-                    tokens::format(body_tokens)
-                )),
-            ],
-        );
+        let mut badges = vec![badge(total.to_string(), muted)];
+        if let Some(n) = self.update_count(dirs).filter(|n| *n > 0) {
+            badges.push(badge(plural(n, "update"), cx.theme().link));
+        }
+        badges.push(div().text_xs().text_color(muted).child(format!(
+            "{} header · {} body tokens",
+            tokens::format(header),
+            tokens::format(body_tokens)
+        )));
+        let title = title_row("Skills", badges);
         let head = self.section_head(key.clone(), title, None, !body.is_empty(), cx);
         body.add_item(key.clone(), None, true, head);
         if !self.panel_open.contains(&key) {
@@ -2108,6 +2121,19 @@ impl MainView {
                         true,
                     )),
             );
+            if let Some(lock) = &dir.lock {
+                self.ensure_check(lock, cx);
+            }
+            let width = SKILL_ROW
+                + if dir.lock.is_some() {
+                    SOURCE_W + ACTION_W
+                } else {
+                    0.
+                };
+            let summary = match &dir.lock {
+                Some(lock) => self.skills_summary(lock, dir, cx),
+                None => div().flex_1(),
+            };
             // Laid out like a skill's row (its indent, then the row's own
             // padding) so the names sit over the counts.
             body.add(
@@ -2121,22 +2147,41 @@ impl MainView {
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .max_w(upx(SKILL_ROW))
+                                .max_w(upx(width))
                                 .gap_1()
-                                .child(div().flex_1())
+                                .child(summary)
                                 .child(column_name(
                                     format!("header-{d}"),
                                     "header",
                                     HEADER_TIP,
                                     muted,
                                 ))
-                                .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted)),
+                                .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted))
+                                .when(dir.lock.is_some(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .w(upx(SOURCE_W))
+                                            .pl_3()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("installed from"),
+                                    )
+                                    .child(div().flex_none().w(upx(ACTION_W)))
+                                }),
                         ),
                 ),
             );
+            if let Some(output) = dir.lock.as_ref().and_then(|l| self.update_output(l, cx)) {
+                body.add(output);
+            }
             for skill in dir.skills.iter().take(MAX_LISTED) {
                 number += 1;
                 let item = format!("{key}/{}", skill.path.display());
+                let source = dir
+                    .lock
+                    .as_ref()
+                    .map(|lock| self.source_cell(lock, &skill.name, cx));
                 let row = self.note_row(
                     item.clone(),
                     Some(number),
@@ -2147,6 +2192,7 @@ impl MainView {
                         link: skill.link.as_deref(),
                         tokens: Some((skill.header_tokens, skill.body_tokens)),
                     },
+                    source,
                     cx,
                 );
                 body.add_item(item, Some(key.clone()), true, row.pl_5());
@@ -2199,6 +2245,7 @@ impl MainView {
                 None,
                 &file.name,
                 NoteFile::plain(&file.path, &file.text),
+                None,
                 cx,
             );
             body.add_item(item, Some(key.clone()), true, row.pl_5());
@@ -2801,7 +2848,6 @@ fn title_row(text: &str, badges: impl IntoIterator<Item = Div>) -> Div {
         .children(badges)
 }
 
-/// A button that shows a file in the file manager, or opens a folder.
 /// How wide a skill's name and its token columns are at most, so the
 /// counts stay near the name on a wide panel.
 const SKILL_ROW: f32 = 520.;
@@ -2833,6 +2879,7 @@ fn column_name(id: String, name: &'static str, tip: &'static str, color: Hsla) -
         })
 }
 
+/// A button that shows a file in the file manager, or opens a folder.
 fn reveal_button(id: SharedString, path: PathBuf, open: bool) -> Button {
     Button::new(id)
         .icon(IconName::FolderOpen)

@@ -13,6 +13,7 @@ pub mod image;
 pub mod sessions;
 pub mod settings;
 pub mod shared;
+pub mod skill_updates;
 pub mod tokens;
 pub mod trash;
 pub mod tree;

@@ -242,7 +242,7 @@ impl MainView {
 
     /// Reads the shared setup, the agents' setups and the folders already
     /// shown again, so a saved file shows its new text everywhere.
-    fn reread_setup(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reread_setup(&mut self, cx: &mut Context<Self>) {
         self.read_shared(cx);
         let agents: Vec<AgentKind> = self.agents.keys().copied().collect();
         for agent in agents {
