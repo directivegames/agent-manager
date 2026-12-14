@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.3.6 (2026-12-14)
 
 - Markdown files have a Preview / Raw switch and a token count. In Raw you can edit a file and save it.
 - Skills show their header tokens (name and description) on each skill, each skills folder and the Skills title, counted with o200k_base.

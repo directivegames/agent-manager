@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "agent-manager"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agent-manager-core",
  "anyhow",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "agent-manager-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -8620,7 +8620,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "dg-dist",
  "dg-update",
