@@ -38,11 +38,13 @@ use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenu, Pop
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::cleanup::{CleanupEvent, CleanupView};
 use crate::confirm::{Question, confirm};
 
 mod markdown;
@@ -857,6 +859,50 @@ impl MainView {
         .detach();
     }
 
+    /// Opens the clean-up dialog for the sessions under the tree row
+    /// `scope`, or for every agent's.
+    fn open_cleanup(&mut self, scope: Option<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
+        let sessions = self.sessions.clone();
+        let age = self.settings.cleanup_age;
+        let view = cx.new(|cx| CleanupView::new(sessions, scope, age, window, cx));
+        cx.subscribe(&view, |this, _, event: &CleanupEvent, cx| match event {
+            CleanupEvent::Started { ids, age } => {
+                if this.settings.cleanup_age != *age {
+                    this.settings.cleanup_age = *age;
+                    // A failed save only loses the choice.
+                    let _ = this.settings.save(&Settings::default_file());
+                }
+                if this.opened.as_ref().is_some_and(|id| ids.contains(id)) {
+                    this.opened = None;
+                    this.stamp = None;
+                    this.transcript = Rc::new(Vec::new());
+                    this.transcript_list.reset(0);
+                }
+                this.marked.clear();
+                this.status = "Cleaning up…".into();
+                cx.notify();
+            }
+            CleanupEvent::Finished { summary } => {
+                this.scan(cx);
+                this.status = summary.clone().into();
+                cx.notify();
+            }
+        })
+        .detach();
+        // While sessions move, the dialog stays open: Stop ends it early.
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let view_state = view.read(cx);
+            let busy = view_state.busy();
+            dialog
+                .title("Clean up old sessions")
+                .w(view_state.width())
+                .keyboard(!busy)
+                .overlay_closable(!busy)
+                .close_button(!busy)
+                .child(view.clone())
+        });
+    }
+
     /// A key press in the tree.
     fn go(&mut self, mv: Move, window: &mut Window, cx: &mut Context<Self>) {
         self.marked.clear();
@@ -1107,6 +1153,16 @@ impl MainView {
                             .ghost()
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| this.scan(cx))),
+                    )
+                    .child(
+                        Button::new("cleanup")
+                            .icon(IconName::BrushCleaning)
+                            .ghost()
+                            .small()
+                            .tooltip("Clean up old sessions")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_cleanup(None, window, cx)
+                            })),
                     ),
             )
             .child(
@@ -1347,6 +1403,10 @@ impl MainView {
         };
         let resume = session.cloned();
         let session = session.map(|s| s.path.clone());
+        let cleanup = match &row.id {
+            id @ (NodeId::Agent(_) | NodeId::Profile(..) | NodeId::Folder(..)) => Some(id.clone()),
+            _ => None,
+        };
         let folder = match &row.kind {
             RowKind::Folder { path, .. } => Some(PathBuf::from(path)).filter(|p| p.is_dir()),
             RowKind::Shared => self.shared.setup.as_ref().map(|s| s.root.clone()),
@@ -1383,6 +1443,16 @@ impl MainView {
                 menu = menu.separator().item(PopupMenuItem::new(label).on_click(
                     move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| this.ask_delete(window, cx));
+                    },
+                ));
+            }
+            if let Some(scope) = cleanup.clone() {
+                let view = view.clone();
+                menu = menu.item(PopupMenuItem::new("Clean up old sessions…").on_click(
+                    move |_, window, cx| {
+                        let scope = scope.clone();
+                        let _ =
+                            view.update(cx, |this, cx| this.open_cleanup(Some(scope), window, cx));
                     },
                 ));
             }

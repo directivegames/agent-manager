@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::MinAge;
+
 /// Where the window was when Agent Manager 0.3 last closed. dg-ui's
 /// `window.json` keeps it since; this is read once, to carry it over.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -22,6 +24,8 @@ pub struct Settings {
     pub window: Option<WindowPlace>,
     /// Show a transcript with its newest part at the top.
     pub newest_first: bool,
+    /// The age the clean-up dialog used last.
+    pub cleanup_age: MinAge,
 }
 
 impl Settings {
@@ -68,6 +72,7 @@ mod tests {
                 height: 600.,
             }),
             newest_first: true,
+            cleanup_age: MinAge::new(2, crate::cleanup::AgeUnit::Weeks),
         };
         settings.save(&file).unwrap();
         assert_eq!(Settings::load(&file), settings);

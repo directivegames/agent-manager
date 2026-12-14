@@ -197,7 +197,7 @@ impl SessionInfo {
 const LONG: u64 = 256 * 1024;
 
 /// A file's size, as `12 KB` or `3.4 MB`.
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     const KB: u64 = 1024;
     match bytes {
         b if b < KB => format!("{b} bytes"),

@@ -162,6 +162,16 @@ pub fn is_scratch(path: &str) -> bool {
         })
 }
 
+/// The key of the folder row a session with this project goes under: the
+/// path, or [`SCRATCH`] for a folder an agent's app made for one session.
+pub fn folder_key(project: &str) -> String {
+    if is_scratch(project) {
+        SCRATCH.to_string()
+    } else {
+        project.to_string()
+    }
+}
+
 /// The last part of a path, for a folder's name.
 pub fn folder_name(path: &str) -> &str {
     path.rsplit(['\\', '/'])
@@ -247,11 +257,7 @@ impl Tree {
                 }
             };
             let scratch = is_scratch(&session.project);
-            let key = if scratch {
-                SCRATCH.to_string()
-            } else {
-                session.project.clone()
-            };
+            let key = folder_key(&session.project);
             let folder = match profile.folders.iter().position(|f| f.key == key) {
                 Some(f) => &mut profile.folders[f],
                 None => {

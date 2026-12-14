@@ -31,6 +31,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 - A project's own setup when you pick a folder: the memory notes the agent keeps for that project (Claude Code keeps its memory per project) and the project's skills (such as `.claude/skills` or `.agents/skills` in the folder, links to other folders included; for Antigravity, also `.agent`, `_agents` and `_agent`, in the folder and the folders above it up to the repository's root). They are read again each time you pick the folder. Copy path puts the folder's path on the clipboard, and Show in Explorer (Show in Finder on a Mac) opens it.
 - Skills and memory start folded: click a section to open it, and a skill or memory note to see it as Markdown. Show in Explorer (Show in Finder on a Mac) opens each skills folder and the memory folder.
 - Right-click a folder or a session to show it in Explorer (Finder on macOS), or a session to delete it.
+- The brush button above the tree (**Clean up old sessions**) moves old sessions to the Recycle Bin (the Trash on macOS) in one go. Pick how long a session must have gone unchanged, in days, weeks or months, or click 1 week, 30 days, 3 months or 12 months. The dialog lists the sessions that old, oldest first, with their size; untick any you want to keep. While they move, the dialog shows how far it has got and what could not be moved, and **Stop** ends it early. Drag the corner at the bottom right to make the dialog larger. Child sessions (subagents, forks) go with the session they came from, and a session whose child changed lately is not old. Right-click an agent, profile or folder and choose **Clean up old sessions…** to clean up only there. The age you used is offered again next time.
 - Right-click a session and choose **Copy resume prompt** to carry it on in a new session of any agent, such as one you can't open from where you are now (a Claude desktop session from your other account). The prompt says where the transcript is and asks the agent to read it, tell you where things stand, and wait for you.
 
 ## Keys
@@ -53,7 +54,7 @@ Ctrl (⌘ on macOS) with + and − makes the whole window larger or smaller, and
 
 In the search box, Enter or ↓ goes back to the tree and Esc clears the search.
 
-Agent Manager only reads these files, except when you delete a session, press Run setup, update a skill, or save a file you edited. Deleting a session, after you confirm, moves its files (with its subagents' files) to the Recycle Bin (the Trash on macOS), where you can restore them.
+Agent Manager only reads these files, except when you delete or clean up sessions, press Run setup, update a skill, or save a file you edited. Deleting a session, after you confirm, moves its files (with its subagents' files) to the Recycle Bin (the Trash on macOS), where you can restore them.
 
 ## Download
 

@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cleanup;
 mod confirm;
 
 use agent_manager_core::settings::Settings;
@@ -94,6 +95,7 @@ actions!(agent_manager, [Quit]);
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        BrushCleaning,
         ClockArrowDown,
         ClockArrowUp,
         Copy,

@@ -4,6 +4,7 @@
 pub mod agent_info;
 pub mod antigravity;
 pub mod claude;
+pub mod cleanup;
 pub mod clipboard;
 pub mod codex;
 pub mod cursor;

@@ -13,17 +13,31 @@ pub const NAME: &str = if cfg!(target_os = "macos") {
 };
 
 /// Moves `paths` (files or folders) to the Recycle Bin or Trash. Paths that
-/// are already gone are skipped.
+/// are already gone are skipped, and so are paths inside another one given:
+/// they go with it.
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<()> {
-    let paths: Vec<&Path> = paths
-        .iter()
-        .map(PathBuf::as_path)
+    let paths: Vec<&Path> = outermost(paths)
+        .into_iter()
         .filter(|p| p.exists())
         .collect();
     if paths.is_empty() {
         return Ok(());
     }
     os::move_to_trash(&paths)
+}
+
+/// `paths` without those inside another of them, and without repeats.
+fn outermost(paths: &[PathBuf]) -> Vec<&Path> {
+    let mut kept: Vec<&Path> = Vec::new();
+    for path in paths {
+        let inside = paths
+            .iter()
+            .any(|other| other != path && path.starts_with(other));
+        if !inside && !kept.contains(&path.as_path()) {
+            kept.push(path);
+        }
+    }
+    kept
 }
 
 #[cfg(windows)]
@@ -140,5 +154,17 @@ mod tests {
     fn missing_paths_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
         move_to_trash(&[dir.path().join("gone.jsonl")]).unwrap();
+    }
+
+    #[test]
+    fn paths_inside_another_given_path_go_with_it() {
+        let folder = PathBuf::from("a").join("id");
+        let paths = [
+            folder.join("subagents").join("x.jsonl"),
+            PathBuf::from("a").join("id.jsonl"),
+            folder.clone(),
+            folder.clone(),
+        ];
+        assert_eq!(outermost(&paths), [paths[1].as_path(), folder.as_path()]);
     }
 }
