@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::agent_info::{find_program, run};
+use crate::agent_info::{SkillDir, find_program, run};
 
 /// The instruction files the script links to `AGENTS.md`, below the home
 /// folder, besides each Claude Code profile's `CLAUDE.md`.
@@ -38,6 +38,9 @@ pub struct Setup {
     /// Antigravity's skills folder.
     pub skills_link: Link,
     pub skills: Vec<SharedSkill>,
+    /// `~/.agents/skills` read as an agent's skills folder is, so its panel
+    /// lists them the same way.
+    pub skill_dir: SkillDir,
     pub profiles: Vec<Profile>,
     /// `LOCAL.md`, the notes that stay on this computer, with its text.
     pub local: Option<(PathBuf, String)>,
@@ -90,15 +93,6 @@ pub struct SharedSkill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
-    /// Where `npx skills` installed it from, when it did.
-    pub installed: Option<Installed>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Installed {
-    /// Such as `owner/repo`.
-    pub source: String,
-    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,6 +228,7 @@ pub fn read_files(home: &Path) -> Option<Setup> {
         links,
         skills_link,
         skills,
+        skill_dir: crate::agent_info::shared_skill_dir(home),
         profiles,
         local,
         script,
@@ -365,11 +360,8 @@ fn claude_profiles(home: &Path) -> Vec<PathBuf> {
 }
 
 /// The skills in `~/.agents/skills`: each folder with a `SKILL.md`, as the
-/// script finds them, with where `npx skills` installed each from.
+/// script finds them.
 fn shared_skills(root: &Path) -> Vec<SharedSkill> {
-    let lock = std::fs::read_to_string(root.join(".skill-lock.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let Ok(entries) = std::fs::read_dir(root.join("skills")) else {
         return Vec::new();
     };
@@ -381,21 +373,10 @@ fn shared_skills(root: &Path) -> Vec<SharedSkill> {
         .map(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let text = std::fs::read_to_string(path.join("SKILL.md")).unwrap_or_default();
-            let entry = lock.as_ref().and_then(|l| l.get("skills")?.get(&*name));
-            let installed = entry.and_then(|e| {
-                Some(Installed {
-                    source: e.get("source")?.as_str()?.to_string(),
-                    commit: e
-                        .get("commit")
-                        .and_then(|c| c.as_str())
-                        .map(|c| c.chars().take(7).collect()),
-                })
-            });
             SharedSkill {
                 name: name.into_owned(),
                 description: crate::agent_info::front_matter(&text).1.unwrap_or_default(),
                 path,
-                installed,
             }
         })
         .collect();
@@ -639,19 +620,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_skills_say_where_they_were_installed_from() {
+    fn shared_skills_are_listed_as_an_agents_are_with_where_they_came_from() {
         let home = home();
         let setup = read_files(home.path()).unwrap();
         assert_eq!(setup.skills.len(), 1);
-        let skill = &setup.skills[0];
+        assert_eq!(setup.skills[0].name, "backlog");
+        // The panel's list: the same as an agent's skills folder.
+        let dir = &setup.skill_dir;
+        assert_eq!(dir.path, home.path().join(".agents").join("skills"));
+        let skill = &dir.skills[0];
         assert_eq!(skill.name, "backlog");
         assert_eq!(skill.description, "My backlog");
+        assert!(!skill.text.is_empty());
+        let lock = dir.lock.as_ref().unwrap();
         assert_eq!(
-            skill.installed,
-            Some(Installed {
-                source: "me/backlog".into(),
-                commit: Some("4800c65".into())
-            })
+            lock.sources.get("backlog").map(String::as_str),
+            Some("me/backlog")
         );
     }
 

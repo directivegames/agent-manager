@@ -83,8 +83,9 @@ pub struct SessionInfo {
     pub size: u64,
     /// The id of the session this one came from, and how.
     pub parent: Option<(String, ChildKind)>,
-    /// The Claude Code profile the session is from: `<name>` for
-    /// `~/.claude-<name>`. `None` for `~/.claude` and for other agents.
+    /// The Claude Code profile the session is from, as the tree names it:
+    /// `~/.claude-<name>`, or another folder `CLAUDE_CONFIG_DIR` names.
+    /// `None` for `~/.claude` and for other agents.
     pub profile: Option<String>,
 }
 

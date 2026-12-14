@@ -5,7 +5,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 ## What it shows
 
 - Every session of these coding agents on this computer, in a tree: agent, with its own mark, then the folder the session worked in, then the session. Folders the Claude or Codex app made for a single chat are grouped under "Scratch folders", always first under their agent. Other folders show the one used last first.
-  - Claude Code: from `~/.claude/projects`, every other profile's `~/.claude-<name>/projects`, and `CLAUDE_CONFIG_DIR`. A session from another profile than `~/.claude` shows the profile's name beside its title, and searching for that name finds its sessions.
+  - Claude Code: from `~/.claude/projects`, every other profile's `~/.claude-<name>/projects`, and `CLAUDE_CONFIG_DIR`. With sessions from more than one profile, Claude Code has a level for each profile (`~/.claude`, `~/.claude-sb`) above its folders. A project's memory comes from its own profile, and searching for a profile's name finds its sessions.
   - Codex: from `~/.codex/sessions` and `~/.codex/archived_sessions`, or the same folders in `CODEX_HOME`. Older compressed sessions are read too.
   - Cursor: agent chats from the editor and the `cursor-agent` command line, in `~/.cursor/projects`. Cursor keeps no tool results or times in these files, so the transcript shows prompts, replies and tool calls, with the time each prompt was sent.
   - Gemini CLI: from `~/.gemini/tmp`, or `.gemini/tmp` in `GEMINI_CLI_HOME`.
@@ -23,7 +23,7 @@ Finds and shows the session transcripts of Claude Code, Codex, Cursor, Gemini CL
 - Skills show their header and body tokens, in columns at the right of each skill. Header tokens are the skill's name and description, which every session loads; body tokens are the rest of SKILL.md, loaded when the skill is used. The Skills title shows the totals. Tokens are counted with o200k_base, the same as the Genesys skill-check; Claude's own counts are close but not the same.
 - The shared agent setup, when you keep one `AGENTS.md` and one folder of skills for every agent in `~/.agents` (each agent's own file links to it). Its row sits at the top of the tree and shows how many links need fixing. Its panel shows:
   - each agent's instruction file joining `~/.agents/AGENTS.md`, and whether its link is in place, a real file, missing, broken or pointing elsewhere;
-  - the shared skills, where each came from (such as the repo `npx skills` installed it from) and every agent it reaches, and Antigravity's skills folder link;
+  - the shared skills, listed as an agent's are: numbered, with their tokens, where each came from, and Update buttons; then which agents read them, and Antigravity's skills folder link;
   - each Claude Code profile (`~/.claude` and every `~/.claude-<name>`), with its `CLAUDE.md` link and its skill links;
   - `LOCAL.md`, the notes that stay on this computer, and whether `~/.agents`' git repo has changes to commit, push or pull.
   - **Run setup** runs `~/.agents/setup.ps1` (`setup.sh` on a Mac), which puts every link back and backs up a file it replaces, and shows what it wrote.

@@ -235,7 +235,8 @@ pub struct MainView {
     /// Each agent's setup, read when its row is first selected.
     agents: HashMap<AgentKind, AgentPanel>,
     /// Each project folder's skills and memory, by agent and folder.
-    projects: HashMap<(AgentKind, String), ProjectPanel>,
+    /// By agent, profile and folder: each profile keeps its own memory.
+    projects: HashMap<(AgentKind, Option<String>, String), ProjectPanel>,
     /// The shared agent setup in `~/.agents`, read at the start and each
     /// time its row is selected.
     shared: SharedPanel,
@@ -403,8 +404,15 @@ impl MainView {
                     for row in all.iter().filter(|r| r.depth == 0) {
                         this.expanded.insert(row.id.clone());
                     }
-                    if let Some(folder) = all.iter().find(|r| r.depth == 1) {
+                    // The first folder, and the profile above it if any.
+                    if let Some(folder) = all
+                        .iter()
+                        .find(|r| matches!(r.kind, RowKind::Folder { .. }))
+                    {
                         this.expanded.insert(folder.id.clone());
+                        if let Some(parent @ NodeId::Profile(..)) = &folder.parent {
+                            this.expanded.insert(parent.clone());
+                        }
                     }
                     this.refresh_rows(cx);
                 }
@@ -488,12 +496,12 @@ impl MainView {
                     self.read_agent(*agent, cx)
                 }
             }
-            NodeId::Folder(agent, key) if key != tree::SCRATCH => {
+            NodeId::Folder(agent, profile, key) if key != tree::SCRATCH => {
                 self.panel_cursor = None;
                 self.agent_scroll.set_offset(Point::default());
                 // Read again each time: skills and notes change, and the
                 // last result stays on screen until the new one is in.
-                self.read_project(*agent, key.clone(), cx)
+                self.read_project(*agent, profile.clone(), key.clone(), cx)
             }
             _ => {}
         }
@@ -536,17 +544,24 @@ impl MainView {
     }
 
     /// Reads a project folder's skills and memory files, off the UI thread.
-    fn read_project(&mut self, agent: AgentKind, folder: String, cx: &mut Context<Self>) {
-        // Claude Code's memory sits next to the project's transcripts.
+    fn read_project(
+        &mut self,
+        agent: AgentKind,
+        profile: Option<String>,
+        folder: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Claude Code's memory sits next to the project's transcripts, in
+        // the profile's own folder.
         let memory = (agent == AgentKind::Claude)
             .then(|| {
                 self.sessions
                     .iter()
-                    .find(|s| s.agent == agent && s.project == folder)
+                    .find(|s| s.agent == agent && s.profile == profile && s.project == folder)
                     .and_then(|s| agent_info::claude_memory_dir(&s.path))
             })
             .flatten();
-        let key = (agent, folder.clone());
+        let key = (agent, profile, folder.clone());
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
@@ -1075,7 +1090,9 @@ impl MainView {
                             .small()
                             .tooltip("Fold every folder")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.expanded.retain(|id| matches!(id, NodeId::Agent(_)));
+                                this.expanded.retain(|id| {
+                                    matches!(id, NodeId::Agent(_) | NodeId::Profile(..))
+                                });
                                 this.refresh_rows(cx);
                                 window.focus(&this.tree_focus, cx);
                             })),
@@ -1190,6 +1207,12 @@ impl MainView {
                     plural(*folders, "folder"),
                     None,
                 ),
+                RowKind::Profile { name, folders, .. } => (
+                    Some(Icon::new(IconName::User).text_color(muted)),
+                    name.clone(),
+                    plural(*folders, "folder"),
+                    None,
+                ),
                 RowKind::Folder {
                     name,
                     scratch,
@@ -1225,14 +1248,11 @@ impl MainView {
                     } else {
                         age
                     };
-                    // A child shows how it came from its parent; a session
-                    // from a second Claude Code profile shows that profile.
                     (
                         icon,
                         session.title.clone(),
                         meta,
-                        kind.map(|k| SharedString::from(k.label()))
-                            .or_else(|| session.profile.clone().map(SharedString::from)),
+                        kind.map(|k| SharedString::from(k.label())),
                     )
                 }
             };
@@ -1621,6 +1641,7 @@ impl MainView {
     fn render_project(
         &self,
         agent: AgentKind,
+        profile: Option<String>,
         name: &str,
         path: &str,
         sessions: usize,
@@ -1630,7 +1651,7 @@ impl MainView {
         let (border, muted) = (theme.border, theme.muted_foreground);
         let project = self
             .projects
-            .get(&(agent, path.to_string()))
+            .get(&(agent, profile.clone(), path.to_string()))
             .and_then(|p| p.project.as_ref());
         let mut body = PanelBody::default();
         match project {
@@ -1651,6 +1672,7 @@ impl MainView {
             }
         }
         let folder = path.to_string();
+        let project_profile = profile.clone();
         // Sessions with no folder recorded sit under a name, not a path.
         let has_path = Path::new(path).is_absolute();
         // Until the folder is read, take it to be there.
@@ -1712,14 +1734,15 @@ impl MainView {
                             .small()
                             .tooltip("Read the project's skills and memory again")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.read_project(agent, folder.clone(), cx);
+                                this.read_project(agent, profile.clone(), folder.clone(), cx);
                                 cx.notify();
                             })),
                     ),
             )
             .child(div().text_xs().text_color(muted).child(format!(
-                "{} · {path} · {}",
+                "{}{} · {path} · {}",
                 agent.label(),
+                project_profile.map_or(String::new(), |p| format!(" ({p})")),
                 plural(sessions, "session")
             )));
         self.panel_frame("project-info", header, body, cx)
@@ -1950,12 +1973,7 @@ impl MainView {
         let NoteFile {
             path, link, tokens, ..
         } = file;
-        let width = SKILL_ROW
-            + if source.is_some() {
-                SOURCE_W + ACTION_W
-            } else {
-                0.
-            };
+        let width = skill_row_width(source.is_some());
         let open = self.panel_open.contains(&key);
         let edited = self.is_edited(path, cx);
         let preview = open.then(|| {
@@ -2127,12 +2145,7 @@ impl MainView {
             if let Some(lock) = &dir.lock {
                 self.ensure_check(lock, cx);
             }
-            let width = SKILL_ROW
-                + if dir.lock.is_some() {
-                    SOURCE_W + ACTION_W
-                } else {
-                    0.
-                };
+            let width = skill_row_width(dir.lock.is_some());
             let summary = match &dir.lock {
                 Some(lock) => self.skills_summary(lock, dir, cx),
                 None => div().flex_1(),
@@ -2160,17 +2173,24 @@ impl MainView {
                                     muted,
                                 ))
                                 .child(column_name(format!("body-{d}"), "body", BODY_TIP, muted))
+                                // One child, as a skill's source cell is:
+                                // two would add a gap and pull the token
+                                // columns out of line with the counts.
                                 .when(dir.lock.is_some(), |d| {
                                     d.child(
-                                        div()
+                                        h_flex()
                                             .flex_none()
-                                            .w(upx(SOURCE_W))
-                                            .pl_3()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("installed from"),
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(upx(SOURCE_W))
+                                                    .pl_3()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("installed from"),
+                                            )
+                                            .child(div().flex_none().w(upx(ACTION_W))),
                                     )
-                                    .child(div().flex_none().w(upx(ACTION_W)))
                                 }),
                         ),
                 ),
@@ -2293,10 +2313,21 @@ impl MainView {
                 scratch: false,
                 name,
             } => {
-                let NodeId::Folder(agent, _) = &row.id else {
+                let NodeId::Folder(agent, profile, _) = &row.id else {
                     unreachable!("a folder row has a folder id")
                 };
-                return self.render_project(*agent, name, path, *sessions, cx);
+                return self.render_project(*agent, profile.clone(), name, path, *sessions, cx);
+            }
+            RowKind::Profile {
+                name,
+                folders,
+                sessions,
+            } => {
+                return empty(format!(
+                    "{name}: {} in {}. Press → to open.",
+                    plural(*sessions, "session"),
+                    plural(*folders, "folder")
+                ));
             }
             RowKind::Folder { path, sessions, .. } => {
                 return empty(format!(
@@ -2858,6 +2889,20 @@ fn title_row(text: &str, badges: impl IntoIterator<Item = Div>) -> Div {
 /// How wide a skill's name and its token columns are at most, so the
 /// counts stay near the name on a wide panel.
 const SKILL_ROW: f32 = 520.;
+
+/// The space `gap_1` puts between the token columns and the source cell.
+const ROW_GAP: f32 = 4.;
+
+/// How wide a skill's row is at most, and its column names' row: the same
+/// for both, and with the source cell's width and the gap before it, so
+/// the token columns sit at the same place in every folder of skills.
+fn skill_row_width(with_source: bool) -> f32 {
+    if with_source {
+        SKILL_ROW + ROW_GAP + SOURCE_W + ACTION_W
+    } else {
+        SKILL_ROW
+    }
+}
 
 /// What the skill columns count, said when the pointer is on their names.
 const HEADER_TIP: &str =

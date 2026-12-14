@@ -89,14 +89,11 @@ fn profile_roots(home: &Path, config_dir: Option<PathBuf>) -> Vec<PathBuf> {
     found
 }
 
-/// The name a profile's sessions show: none for `~/.claude`, `<name>` for
-/// `~/.claude-<name>`, and the folder's name for any other folder.
+/// The name a profile's sessions show: none for `~/.claude`, and the
+/// folder for any other, from the home folder when it is in it, as
+/// `~/.claude-sb`.
 fn profile_name(home: &Path, root: &Path) -> Option<String> {
-    if root == home.join(".claude") {
-        return None;
-    }
-    let name = root.file_name()?.to_string_lossy();
-    Some(name.strip_prefix(".claude-").unwrap_or(&name).to_string())
+    (root != home.join(".claude")).then(|| crate::shared::short(root, home))
 }
 
 impl Agent for Claude {
@@ -772,14 +769,13 @@ mod tests {
         assert_eq!(profile_roots(h, Some(h.join(".claude-sb"))).len(), 3);
 
         let names: Vec<Option<String>> = roots.iter().map(|r| profile_name(h, r)).collect();
-        let folder = other.path().file_name().unwrap().to_string_lossy();
         assert_eq!(
             names,
             [
-                Some(folder.into_owned()),
+                Some(other.path().display().to_string()),
                 None,
-                Some("sb".into()),
-                Some("zz".into())
+                Some("~/.claude-sb".into()),
+                Some("~/.claude-zz".into())
             ]
         );
     }
@@ -790,10 +786,10 @@ mod tests {
         write(dir.path(), "p", "s1.jsonl", SESSION);
         let claude = Claude {
             root: dir.path().to_path_buf(),
-            profile: Some("sb".into()),
+            profile: Some("~/.claude-sb".into()),
         };
         let found = claude.scan().unwrap();
-        assert_eq!(found[0].profile.as_deref(), Some("sb"));
+        assert_eq!(found[0].profile.as_deref(), Some("~/.claude-sb"));
         assert!(crate::sessions::matches(&found[0], "login sb"));
     }
 

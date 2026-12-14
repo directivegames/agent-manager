@@ -1,7 +1,9 @@
 //! The session list as a tree: agent, then the folder the agent worked in,
 //! then sessions, with each child session (subagent, fork, started,
 //! continued) under the session it came from, even when it worked in
-//! another folder. Also the rows the tree shows and how the keys move
+//! another folder. An agent with sessions from more than one profile (Claude
+//! Code's `~/.claude` and `~/.claude-<name>`) has a level for each profile
+//! above its folders. Also the rows the tree shows and how the keys move
 //! through them, so the UI only draws.
 
 use std::collections::{HashMap, HashSet};
@@ -15,8 +17,11 @@ pub enum NodeId {
     /// The shared agent setup in `~/.agents`.
     Shared,
     Agent(AgentKind),
-    /// The agent and the folder's key: its path, or [`SCRATCH`].
-    Folder(AgentKind, String),
+    /// The agent and the profile's name, `None` for the agent's own folder.
+    Profile(AgentKind, Option<String>),
+    /// The agent, the profile, and the folder's key: its path, or
+    /// [`SCRATCH`].
+    Folder(AgentKind, Option<String>, String),
     /// The agent and the session's id.
     Session(AgentKind, String),
 }
@@ -33,6 +38,12 @@ pub enum RowKind {
     Agent {
         agent: AgentKind,
         folders: usize,
+    },
+    /// One of an agent's profiles, when it has more than one.
+    Profile {
+        name: String,
+        folders: usize,
+        sessions: usize,
     },
     Folder {
         name: String,
@@ -70,7 +81,34 @@ const SHARED_WORDS: &str = "shared setup ~/.agents";
 #[derive(Debug)]
 struct AgentNode {
     agent: AgentKind,
+    /// The default profile first. Its rows show only when there is more
+    /// than one.
+    profiles: Vec<ProfileNode>,
+    /// Whether the agent has sessions from more than one profile, so each
+    /// profile gets a row.
+    split: bool,
+}
+
+#[derive(Debug)]
+struct ProfileNode {
+    profile: Option<String>,
     folders: Vec<FolderNode>,
+}
+
+impl AgentNode {
+    fn folders(&self) -> impl Iterator<Item = &FolderNode> {
+        self.profiles.iter().flat_map(|p| &p.folders)
+    }
+}
+
+/// What a profile's row says: its name, or `~/.claude` for the agent's own
+/// folder.
+pub fn profile_label(agent: AgentKind, profile: Option<&str>) -> String {
+    match (profile, agent) {
+        (Some(name), _) => name.to_string(),
+        (None, AgentKind::Claude) => "~/.claude".into(),
+        (None, _) => "Default".into(),
+    }
 }
 
 #[derive(Debug)]
@@ -170,6 +208,16 @@ impl Tree {
             }
         }
 
+        // Decided from every session, not only the ones a search keeps, so
+        // the tree keeps its shape while searching.
+        let mut profiles: HashMap<AgentKind, HashSet<Option<&str>>> = HashMap::new();
+        for s in sessions {
+            profiles
+                .entry(s.agent)
+                .or_default()
+                .insert(s.profile.as_deref());
+        }
+
         let mut agents: Vec<AgentNode> = Vec::new();
         for node in nodes {
             let session = &sessions[node.index];
@@ -178,9 +226,24 @@ impl Tree {
                 None => {
                     agents.push(AgentNode {
                         agent: session.agent,
-                        folders: Vec::new(),
+                        profiles: Vec::new(),
+                        split: profiles.get(&session.agent).is_some_and(|p| p.len() > 1),
                     });
                     agents.last_mut().unwrap()
+                }
+            };
+            let profile = match agent
+                .profiles
+                .iter()
+                .position(|p| p.profile == session.profile)
+            {
+                Some(p) => &mut agent.profiles[p],
+                None => {
+                    agent.profiles.push(ProfileNode {
+                        profile: session.profile.clone(),
+                        folders: Vec::new(),
+                    });
+                    agent.profiles.last_mut().unwrap()
                 }
             };
             let scratch = is_scratch(&session.project);
@@ -189,10 +252,10 @@ impl Tree {
             } else {
                 session.project.clone()
             };
-            let folder = match agent.folders.iter().position(|f| f.key == key) {
-                Some(f) => &mut agent.folders[f],
+            let folder = match profile.folders.iter().position(|f| f.key == key) {
+                Some(f) => &mut profile.folders[f],
                 None => {
-                    agent.folders.push(FolderNode {
+                    profile.folders.push(FolderNode {
                         name: if scratch {
                             "Scratch folders".into()
                         } else {
@@ -211,18 +274,24 @@ impl Tree {
                         count: 0,
                         latest: SystemTime::UNIX_EPOCH,
                     });
-                    agent.folders.last_mut().unwrap()
+                    profile.folders.last_mut().unwrap()
                 }
             };
             folder.count += node.count();
             folder.latest = folder.latest.max(node.latest(sessions));
             folder.sessions.push(node);
         }
-        // Scratch folders first, then the folder used last.
+        // The default profile first, then by name. In each, scratch
+        // folders first, then the folder used last.
         for agent in &mut agents {
-            agent
-                .folders
-                .sort_by_key(|f| (f.key != SCRATCH, std::cmp::Reverse(f.latest)));
+            agent.profiles.sort_by(|a, b| {
+                (a.profile.is_some(), &a.profile).cmp(&(b.profile.is_some(), &b.profile))
+            });
+            for profile in &mut agent.profiles {
+                profile
+                    .folders
+                    .sort_by_key(|f| (f.key != SCRATCH, std::cmp::Reverse(f.latest)));
+            }
         }
         agents.sort_by_key(|a| a.agent as u8);
         let shared = shared && SHARED_WORDS.contains(&query.to_lowercase());
@@ -233,7 +302,7 @@ impl Tree {
     pub fn count(&self) -> usize {
         self.agents
             .iter()
-            .flat_map(|a| &a.folders)
+            .flat_map(AgentNode::folders)
             .map(|f| f.count)
             .sum()
     }
@@ -267,7 +336,7 @@ impl Tree {
                 depth: 0,
                 kind: RowKind::Agent {
                     agent: agent.agent,
-                    folders: agent.folders.len(),
+                    folders: agent.folders().count(),
                 },
                 expandable: true,
                 expanded: is_open,
@@ -275,30 +344,69 @@ impl Tree {
             if !is_open {
                 continue;
             }
-            for folder in &agent.folders {
-                let fid = NodeId::Folder(agent.agent, folder.key.clone());
-                let f_open = open(&fid);
-                rows.push(Row {
-                    id: fid.clone(),
-                    parent: Some(id.clone()),
-                    depth: 1,
-                    kind: RowKind::Folder {
-                        name: folder.name.clone(),
-                        path: folder.path.clone(),
-                        scratch: folder.key == SCRATCH,
-                        sessions: folder.count,
-                    },
-                    expandable: true,
-                    expanded: f_open,
-                });
-                if f_open {
-                    for node in &folder.sessions {
-                        session_rows(node, sessions, &fid, 2, &open, &mut rows);
+            for profile in &agent.profiles {
+                // With one profile, its folders sit right under the agent.
+                let (parent, depth) = if agent.split {
+                    let pid = NodeId::Profile(agent.agent, profile.profile.clone());
+                    let p_open = open(&pid);
+                    rows.push(Row {
+                        id: pid.clone(),
+                        parent: Some(id.clone()),
+                        depth: 1,
+                        kind: RowKind::Profile {
+                            name: profile_label(agent.agent, profile.profile.as_deref()),
+                            folders: profile.folders.len(),
+                            sessions: profile.folders.iter().map(|f| f.count).sum(),
+                        },
+                        expandable: true,
+                        expanded: p_open,
+                    });
+                    if !p_open {
+                        continue;
                     }
+                    (pid, 2)
+                } else {
+                    (id.clone(), 1)
+                };
+                for folder in &profile.folders {
+                    let fid =
+                        NodeId::Folder(agent.agent, profile.profile.clone(), folder.key.clone());
+                    folder_rows(folder, sessions, fid, &parent, depth, &open, &mut rows);
                 }
             }
         }
         rows
+    }
+}
+
+/// A folder's row and, when it is open, its sessions'.
+fn folder_rows(
+    folder: &FolderNode,
+    sessions: &[SessionInfo],
+    id: NodeId,
+    parent: &NodeId,
+    depth: usize,
+    open: &dyn Fn(&NodeId) -> bool,
+    rows: &mut Vec<Row>,
+) {
+    let is_open = open(&id);
+    rows.push(Row {
+        id: id.clone(),
+        parent: Some(parent.clone()),
+        depth,
+        kind: RowKind::Folder {
+            name: folder.name.clone(),
+            path: folder.path.clone(),
+            scratch: folder.key == SCRATCH,
+            sessions: folder.count,
+        },
+        expandable: true,
+        expanded: is_open,
+    });
+    if is_open {
+        for node in &folder.sessions {
+            session_rows(node, sessions, &id, depth + 1, open, rows);
+        }
     }
 }
 
@@ -481,6 +589,7 @@ mod tests {
                 let name = match r.kind {
                     RowKind::Shared => "Shared setup".to_string(),
                     RowKind::Agent { agent, .. } => agent.label().to_string(),
+                    RowKind::Profile { name, sessions, .. } => format!("{name} ({sessions})"),
                     RowKind::Folder { name, sessions, .. } => format!("{name} ({sessions})"),
                     RowKind::Session { index, .. } => sessions[index].id.clone(),
                 };
@@ -516,7 +625,7 @@ mod tests {
     fn scratch_folders_come_first_even_when_used_least_recently() {
         let sessions = sample();
         let tree = Tree::build(&sessions, "", false);
-        let keys: Vec<&str> = tree.agents[0]
+        let keys: Vec<&str> = tree.agents[0].profiles[0]
             .folders
             .iter()
             .map(|f| f.key.as_str())
@@ -550,6 +659,54 @@ mod tests {
     }
 
     #[test]
+    fn a_second_profile_puts_a_level_under_the_agent_that_a_search_keeps() {
+        let mut sessions = sample();
+        let mut other = session("sb1", r"D:\work\grit", 0, None);
+        other.profile = Some("~/.claude-sb".into());
+        sessions.insert(0, other);
+        let tree = Tree::build(&sessions, "", false);
+        assert_eq!(
+            everything(&tree, &sessions)[..5],
+            [
+                "Claude Code",
+                "  ~/.claude (7)",
+                "    Scratch folders (1)",
+                "      scratch",
+                "    grit (3)",
+            ]
+        );
+        assert_eq!(
+            everything(&tree, &sessions)[12..],
+            ["  ~/.claude-sb (1)", "    grit (1)", "      sb1"]
+        );
+        // The same folder under each profile is a row of its own.
+        let ids: HashSet<NodeId> = tree
+            .rows(&sessions, &HashSet::new(), true)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let grit = |p: Option<&str>| {
+            NodeId::Folder(
+                AgentKind::Claude,
+                p.map(String::from),
+                r"D:\work\grit".into(),
+            )
+        };
+        assert!(ids.contains(&grit(None)) && ids.contains(&grit(Some("~/.claude-sb"))));
+        // A search that finds one profile's sessions keeps both levels.
+        let found = Tree::build(&sessions, "sb1", false);
+        assert_eq!(
+            everything(&found, &sessions),
+            [
+                "Claude Code",
+                "  ~/.claude-sb (1)",
+                "    grit (1)",
+                "      sb1"
+            ]
+        );
+    }
+
+    #[test]
     fn a_loop_of_parents_still_shows_every_session() {
         let sessions = vec![
             session("a", "p", 1, Some(("b", ChildKind::Fork))),
@@ -564,7 +721,7 @@ mod tests {
         let tree = Tree::build(&sessions, "", false);
         let open: HashSet<NodeId> = [
             NodeId::Agent(AgentKind::Claude),
-            NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into()),
+            NodeId::Folder(AgentKind::Claude, None, r"D:\work\grit".into()),
         ]
         .into();
         let ids: Vec<NodeId> = tree
@@ -573,7 +730,7 @@ mod tests {
             .map(|r| r.id)
             .collect();
         let s = |id: &str| NodeId::Session(AgentKind::Claude, id.into());
-        let f = |key: &str| NodeId::Folder(AgentKind::Claude, key.into());
+        let f = |key: &str| NodeId::Folder(AgentKind::Claude, None, key.into());
         assert_eq!(
             ids,
             [
@@ -592,9 +749,9 @@ mod tests {
         let sessions = sample();
         let tree = Tree::build(&sessions, "", false);
         let agent = NodeId::Agent(AgentKind::Claude);
-        let grit = NodeId::Folder(AgentKind::Claude, r"D:\work\grit".into());
+        let grit = NodeId::Folder(AgentKind::Claude, None, r"D:\work\grit".into());
         let main = NodeId::Session(AgentKind::Claude, "main".into());
-        let scratch = NodeId::Folder(AgentKind::Claude, SCRATCH.into());
+        let scratch = NodeId::Folder(AgentKind::Claude, None, SCRATCH.into());
         let open: HashSet<NodeId> = [agent.clone(), grit.clone()].into();
         let rows = tree.rows(&sessions, &open, false);
         let go = |from: &NodeId, mv| step(&rows, Some(from), mv);

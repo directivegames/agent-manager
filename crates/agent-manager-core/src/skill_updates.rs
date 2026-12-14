@@ -53,7 +53,7 @@ pub fn lock_for(dir: &Path) -> Option<Lock> {
     lock_in(dir, &dirs::home_dir()?)
 }
 
-fn lock_in(dir: &Path, home: &Path) -> Option<Lock> {
+pub(crate) fn lock_in(dir: &Path, home: &Path) -> Option<Lock> {
     let real = follow(dir);
     let real = real.canonicalize().unwrap_or(real);
     let agents = home.join(".agents");

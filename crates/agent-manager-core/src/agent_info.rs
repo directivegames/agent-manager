@@ -321,6 +321,22 @@ fn skill_dir(path: PathBuf, source: SkillSource) -> SkillDir {
     let lock = matches!(source, SkillSource::Own | SkillSource::Shared)
         .then(|| crate::skill_updates::lock_for(&path))
         .flatten();
+    skill_dir_with(path, source, lock)
+}
+
+/// `~/.agents/skills` below `home`, read as an agent's skills folder is,
+/// with the `skills` tool's lock file that lists where each came from.
+pub(crate) fn shared_skill_dir(home: &Path) -> SkillDir {
+    let path = shared_skills(home);
+    let lock = crate::skill_updates::lock_in(&path, home);
+    skill_dir_with(path, SkillSource::Shared, lock)
+}
+
+fn skill_dir_with(
+    path: PathBuf,
+    source: SkillSource,
+    lock: Option<crate::skill_updates::Lock>,
+) -> SkillDir {
     SkillDir {
         lock,
         source,

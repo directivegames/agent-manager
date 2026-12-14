@@ -257,9 +257,9 @@ impl MainView {
             });
             self.agents.entry(agent).or_default()._task = Some(task);
         }
-        let projects: Vec<(AgentKind, String)> = self.projects.keys().cloned().collect();
-        for (agent, folder) in projects {
-            self.read_project(agent, folder, cx);
+        let projects: Vec<_> = self.projects.keys().cloned().collect();
+        for (agent, profile, folder) in projects {
+            self.read_project(agent, profile, folder, cx);
         }
     }
 

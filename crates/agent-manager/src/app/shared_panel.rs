@@ -289,72 +289,14 @@ impl MainView {
             body.add_item(key, None, true, row);
         }
 
-        // The shared skills, and every agent each one reaches.
-        let title = title_row(
-            "Skills",
-            [badge(format!("{} shared", setup.skills.len()), muted)],
-        );
-        body.add(heading(
-            h_flex().gap_2().child(title.flex_1()).child(reveal_button(
-                "reveal-shared-skills".into(),
-                setup.root.join("skills"),
-                true,
-            )),
-            true,
+        // The shared skills, listed as an agent's are, then who reads them.
+        self.skills_section(body, "shared", std::slice::from_ref(&setup.skill_dir), cx);
+        body.add(div().pl_6().pt_1().text_xs().text_color(muted).child(
+            "Codex, Cursor, Gemini CLI and opencode read this folder. Claude Code reads each skill through a link in each profile, and Antigravity through its folder link.",
         ));
-        let profiles = setup.profiles.len();
-        for skill in &setup.skills {
-            let in_profiles = setup
-                .profiles
-                .iter()
-                .filter(|p| {
-                    p.skills
-                        .iter()
-                        .any(|l| l.who == skill.name && l.state.is_ok())
-                })
-                .count();
-            let from = match &skill.installed {
-                Some(i) => match &i.commit {
-                    Some(commit) => {
-                        format!("from {} at {commit}, installed with npx skills", i.source)
-                    }
-                    None => format!("from {}, installed with npx skills", i.source),
-                },
-                None => "made in ~/.agents".into(),
-            };
-            let antigravity = if setup.skills_link.state.is_ok() {
-                "Antigravity through its folder link"
-            } else {
-                "not Antigravity: its folder link is not in place"
-            };
-            body.add(
-                v_flex()
-                    .py_1()
-                    .px_1()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(skill.name.clone()))
-                            .child(div().text_xs().text_color(muted).truncate().child(from)),
-                    )
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "Reaches Codex, Cursor, Gemini CLI and opencode, which read the folder; {antigravity}; and Claude Code through a link in {in_profiles} of {}.",
-                        plural(profiles, "profile")
-                    ))),
-            );
-        }
-        if setup.skills.is_empty() {
-            body.add(
-                div()
-                    .px_1()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("No shared skills yet."),
-            );
-        }
         body.add(
             h_flex()
+                .pl_6()
                 .pt_1()
                 .gap_2()
                 .text_xs()
